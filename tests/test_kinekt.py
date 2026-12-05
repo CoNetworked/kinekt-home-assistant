@@ -4,6 +4,7 @@ Run: scripts/test-home-assistant.sh
 """
 import datetime
 import json
+import re
 
 import aiohttp
 from homeassistant import config_entries
@@ -16,7 +17,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed, async_mock_service
 
 from custom_components.kinekt import logic
-from custom_components.kinekt.const import CONF_API_URL, CONF_CREDENTIAL, DOMAIN
+from custom_components.kinekt.const import CONF_ALLOW_LOCKS, CONF_API_URL, CONF_CODE_SLOTS, CONF_CREDENTIAL, DOMAIN
 import zoneinfo
 
 API = 'https://kinekt.test'
@@ -45,7 +46,7 @@ def kinekt(mock, config=None, effects=None, status=200, exc=None, wait=None):
         mock.get(f'{API}/v1/home-bridge/wait', status=status, json=wait)
     else:
         mock.get(f'{API}/v1/home-bridge/wait', status=404 if status == 200 else status, json={})
-    for path in ('report', 'catalog', 'effects/report', 'lights/report'):
+    for path in ('report', 'catalog', 'effects/report', 'lights/report', 'locks/report', 'locks/codes/report', 'locks/windows/report', 'tvs/report'):
         mock.post(f'{API}/v1/home-bridge/{path}', status=status, json={'ok': True})
 
 
@@ -356,7 +357,7 @@ async def test_a_light_turned_off_now_from_kinekt(hass: HomeAssistant, aioclient
     assert hass.states.get('light.porch').state == 'off'
     assert await until(lambda: sent(aioclient_mock, '/v1/home-bridge/lights/report'))
     assert sent(aioclient_mock, '/v1/home-bridge/lights/report')[0] == {'commandId': COMMAND, 'status': 'done'}
-    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights']
+    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect']
     # The same request again (Kinekt hasn't heard yet): it doesn't run twice.
     await bridge.take_lights(logic.validate_lights(lights([off])))
     assert calls == ['turn_off']
@@ -456,5 +457,849 @@ async def test_a_kinekt_restarting_is_not_an_older_kinekt(hass: HomeAssistant, a
     assert await until(lambda: not bridge.legacy and bridge.unwatch is not None, seconds=5)
     await bridge.check_in(fetch=False)
     reports = sent(aioclient_mock, '/v1/home-bridge/report')
-    assert reports and reports[-1].get('features') == ['lights']
+    assert reports and reports[-1].get('features') == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect']
 
+
+
+# 1.4: locks (#425). Off until the family turns on "Let Kinekt lock and unlock" in the options.
+LOCK_COMMAND = '7d2b8f3c-0000-4000-8000-0000000000e1'
+
+
+def lock_service(hass, lock):
+    """A real lock service in this Home Assistant that changes the state it reports."""
+    calls = []
+
+    async def handle(call):
+        calls.append(call.service)
+        hass.states.async_set(lock, 'locked' if call.service == 'lock' else 'unlocked', {'friendly_name': 'Garage door'})
+    hass.services.async_register('lock', 'lock', handle)
+    hass.services.async_register('lock', 'unlock', handle)
+    return calls
+
+
+def lock_answer(commands, etag='l1'):
+    return {'etag': etag, 'config': {'entityIds': ['sun.sun', 'lock.garage_door']}, 'effects': [], 'lights': lights(), 'locks': {'commands': list(commands)}, 'checkInSeconds': 600}
+
+
+async def test_kinekt_cannot_move_a_lock_until_the_family_allows_it(hass: HomeAssistant, aioclient_mock):
+    """Kinekt's servers alone can never open a door: with the option off, an unlock is refused and Kinekt hears so."""
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('lock.garage_door', 'locked', {'friendly_name': 'Garage door'})
+    calls = lock_service(hass, 'lock.garage_door')
+    unlock = {'id': LOCK_COMMAND, 'entityId': 'lock.garage_door', 'command': 'unlock', 'expiresAt': iso(datetime.timedelta(minutes=2))}
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun', 'lock.garage_door']}, wait=lock_answer([unlock]))
+    await setup(hass, aioclient_mock)
+    assert await until(lambda: sent(aioclient_mock, '/v1/home-bridge/locks/report'))
+    assert calls == []
+    assert hass.states.get('lock.garage_door').state == 'locked'
+    assert sent(aioclient_mock, '/v1/home-bridge/locks/report')[0] == {'commandId': LOCK_COMMAND, 'status': 'failed'}
+    report = sent(aioclient_mock, '/v1/home-bridge/report')[0]
+    assert report['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect']
+    # The lock's state is shared like any reading (only its state, no attributes).
+    assert {'entityId': 'lock.garage_door', 'state': 'locked', 'unit': None} in report['states']
+
+
+async def test_with_the_option_on_kinekt_locks_and_unlocks_once(hass: HomeAssistant, aioclient_mock):
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('lock.garage_door', 'locked', {'friendly_name': 'Garage door'})
+    calls = lock_service(hass, 'lock.garage_door')
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun', 'lock.garage_door']}, wait=lock_answer([]))
+    entry = await setup(hass, aioclient_mock)
+    bridge = entry.runtime_data
+    assert bridge.allow_locks is False
+
+    # The family turns it on in the integration's options; Kinekt hears it on the next report.
+    flow = await hass.config_entries.options.async_init(entry.entry_id)
+    assert flow['type'] is FlowResultType.FORM
+    result = await hass.config_entries.options.async_configure(flow['flow_id'], {CONF_ALLOW_LOCKS: True})
+    assert result['type'] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options[CONF_ALLOW_LOCKS] is True and bridge.allow_locks is True
+    assert await until(lambda: any(r.get('features') == ['lights', 'locks', 'lock-timers', 'unlock-windows', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect'] for r in sent(aioclient_mock, '/v1/home-bridge/report')))
+
+    unlock = {'id': LOCK_COMMAND, 'entityId': 'lock.garage_door', 'command': 'unlock', 'expiresAt': iso(datetime.timedelta(minutes=2))}
+    await bridge.run_lock_commands(logic.validate_locks({'commands': [unlock]})['commands'])
+    assert calls == ['unlock'] and hass.states.get('lock.garage_door').state == 'unlocked'
+    assert {'commandId': LOCK_COMMAND, 'status': 'done'} in sent(aioclient_mock, '/v1/home-bridge/locks/report')
+    # The same request again (Kinekt hasn't heard yet): it doesn't run twice. An old one: never.
+    await bridge.run_lock_commands(logic.validate_locks({'commands': [unlock]})['commands'])
+    stale = dict(unlock, id='7d2b8f3c-0000-4000-8000-0000000000e2', command='lock', expiresAt=iso(datetime.timedelta(seconds=-1)))
+    await bridge.run_lock_commands(logic.validate_locks({'commands': [stale]})['commands'])
+    assert calls == ['unlock']
+
+    # Turned off again: refused at once.
+    flow = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(flow['flow_id'], {CONF_ALLOW_LOCKS: False})
+    await hass.async_block_till_done()
+    again = dict(unlock, id='7d2b8f3c-0000-4000-8000-0000000000e3', command='lock')
+    await bridge.run_lock_commands(logic.validate_locks({'commands': [again]})['commands'])
+    assert calls == ['unlock']
+    assert {'commandId': again['id'], 'status': 'failed'} in sent(aioclient_mock, '/v1/home-bridge/locks/report')
+
+
+async def test_a_lock_that_refuses_is_reported_failed(hass: HomeAssistant, aioclient_mock):
+    """A lock that wants a code, or is jammed: Home Assistant raises, Kinekt hears 'failed'."""
+    from homeassistant.exceptions import HomeAssistantError
+    hass.states.async_set('lock.garage_door', 'locked')
+
+    async def refuse(call):
+        raise HomeAssistantError('needs a code')
+    hass.services.async_register('lock', 'unlock', refuse)
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun', 'lock.garage_door']}, wait=lock_answer([]))
+    entry = await setup(hass, aioclient_mock)
+    bridge = entry.runtime_data
+    bridge.allow_locks = True
+    unlock = {'id': LOCK_COMMAND, 'entityId': 'lock.garage_door', 'command': 'unlock', 'expiresAt': iso(datetime.timedelta(minutes=2))}
+    await bridge.run_lock_commands(logic.validate_locks({'commands': [unlock]})['commands'])
+    assert {'commandId': LOCK_COMMAND, 'status': 'failed'} in sent(aioclient_mock, '/v1/home-bridge/locks/report')
+
+
+def test_kinekt_lock_settings_are_checked():
+    """Only locks, lock or unlock, real IDs and times; anything else is refused whole."""
+    good = {'commands': [{'id': LOCK_COMMAND, 'entityId': 'lock.front_door', 'command': 'lock', 'expiresAt': iso(datetime.timedelta(minutes=2))}]}
+    assert logic.validate_locks(good)['commands'][0]['entityId'] == 'lock.front_door'
+    assert logic.validate_locks(None) == {'commands': [], 'timezone': None, 'timers': [], 'codes': None}
+    for bad in [
+        {'commands': [{'id': LOCK_COMMAND, 'entityId': 'light.porch', 'command': 'lock', 'expiresAt': iso(datetime.timedelta(minutes=2))}]},
+        {'commands': [{'id': LOCK_COMMAND, 'entityId': 'lock.front_door', 'command': 'open', 'expiresAt': iso(datetime.timedelta(minutes=2))}]},
+        {'commands': [{'id': LOCK_COMMAND, 'entityId': 'lock.front_door', 'command': 'turn_off', 'expiresAt': iso(datetime.timedelta(minutes=2))}]},
+        {'commands': [{'id': 'not-a-uuid', 'entityId': 'lock.front_door', 'command': 'lock', 'expiresAt': iso(datetime.timedelta(minutes=2))}]},
+        {'commands': [{'id': LOCK_COMMAND, 'entityId': 'lock.front_door', 'command': 'lock', 'expiresAt': '2026-11-21T20:00:00'}]},
+        {'commands': 'everything'},
+        'locks',
+    ]:
+        with pytest.raises(logic.BridgeError):
+            logic.validate_locks(bad)
+
+
+async def test_device_list_includes_locks(hass: HomeAssistant, aioclient_mock):
+    hass.states.async_set('lock.front_door', 'locked', {'friendly_name': 'Front door', 'code_format': '^\\d{4}$'})
+    hass.states.async_set('person.todd', 'home')
+    kinekt(aioclient_mock)
+    entry = await setup(hass, aioclient_mock)
+    await entry.runtime_data.share_catalog({'operationId': '7d2b8f3c-0000-4000-8000-0000000000f1', 'expiresAt': iso(datetime.timedelta(minutes=5))})
+    entities = sent(aioclient_mock, '/v1/home-bridge/catalog')[-1]['entities']
+    assert {'entityId': 'lock.front_door', 'name': 'Front door'} in entities
+    assert not any(e['entityId'].startswith('person.') for e in entities)
+
+
+# 1.5 (#428): lock timers and door codes.
+TIMER_AT = '7d2b8f3c-0000-4000-8000-0000000000a1'
+TIMER_AFTER = '7d2b8f3c-0000-4000-8000-0000000000a2'
+DOOR_CODE = '7d2b8f3c-0000-4000-8000-0000000000c1'
+DENVER = zoneinfo.ZoneInfo('America/Denver')
+
+
+async def lock_bridge(hass, aioclient_mock, platform='kkhome'):
+    """A shared garage lock from `platform`, and the family allowing Kinekt to lock."""
+    from homeassistant.helpers import entity_registry as er
+    er.async_get(hass).async_get_or_create('lock', platform, 'garage-1', suggested_object_id='garage_door')
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('lock.garage_door', 'locked', {'friendly_name': 'Garage door'})
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun', 'lock.garage_door']}, wait=lock_answer([]))
+    entry = await setup(hass, aioclient_mock)
+    bridge = entry.runtime_data
+    bridge.allow_locks = True
+    return entry, bridge
+
+
+def code_service(hass, domain, set_name, clear_name, slot=7):
+    """A lock integration's code services; KK Home answers with the slot it chose."""
+    from homeassistant.core import SupportsResponse
+    calls = []
+
+    async def put(call):
+        calls.append(('set', dict(call.data)))
+        return {'lock.garage_door': {'slot': slot}} if domain == 'kkhome' else None
+
+    async def take(call):
+        calls.append(('clear', dict(call.data)))
+    hass.services.async_register(domain, set_name, put, supports_response=SupportsResponse.OPTIONAL if domain == 'kkhome' else SupportsResponse.NONE)
+    hass.services.async_register(domain, clear_name, take)
+    return calls
+
+
+def a_code(starts, ends, entities=('lock.garage_door',)):
+    return {'id': DOOR_CODE, 'name': 'Sitter', 'code': '482915', 'entityIds': list(entities),
+            'startsAt': starts.isoformat().replace('+00:00', 'Z'), 'endsAt': ends.isoformat().replace('+00:00', 'Z')}
+
+
+async def test_lock_timers_lock_at_their_time_and_again_after_an_unlock(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await lock_bridge(hass, aioclient_mock)
+    calls = lock_service(hass, 'lock.garage_door')
+    now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
+    local = now.astimezone(DENVER)
+    timers = [{'id': TIMER_AT, 'kind': 'at', 'entityIds': ['lock.garage_door'], 'at': {'kind': 'time', 'time': local.strftime('%H:%M')}, 'days': [1, 2, 3, 4, 5, 6, 7]},
+              {'id': TIMER_AFTER, 'kind': 'after', 'entityIds': ['lock.garage_door'], 'minutes': 10}]
+    hass.states.async_set('lock.garage_door', 'unlocked', {'friendly_name': 'Garage door'})
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': timers, 'codes': []}))
+    # The time came: locked, once that day.
+    assert calls == ['lock']
+    await bridge.run_lock_timers(now + datetime.timedelta(minutes=1))
+    assert calls == ['lock']
+
+    # Unlocked again: ten minutes later it locks again, once for that unlock.
+    hass.states.async_set('lock.garage_door', 'unlocked', {'friendly_name': 'Garage door'})
+    unlocked = hass.states.get('lock.garage_door').last_changed
+    await bridge.run_lock_timers(unlocked + datetime.timedelta(minutes=9))
+    assert calls == ['lock']
+    await bridge.run_lock_timers(unlocked + datetime.timedelta(minutes=10, seconds=5))
+    assert calls == ['lock', 'lock']
+    # A lock that stays open (Passage Mode, say): asked once for that unlock, not every 30 seconds.
+    ignored = []
+
+    async def stays_open(call):
+        ignored.append(call.service)
+    hass.services.async_register('lock', 'lock', stays_open)
+    hass.states.async_set('lock.garage_door', 'unlocked', {'friendly_name': 'Garage door'})
+    unlocked = hass.states.get('lock.garage_door').last_changed
+    await bridge.run_lock_timers(unlocked + datetime.timedelta(minutes=11))
+    await bridge.run_lock_timers(unlocked + datetime.timedelta(minutes=20))
+    assert ignored == ['lock'], 'the same unlock is acted on once'
+
+    # The family turns locks from Kinekt off: timers stop.
+    bridge.allow_locks = False
+    hass.states.async_set('lock.garage_door', 'locked', {'friendly_name': 'Garage door'})
+    hass.states.async_set('lock.garage_door', 'unlocked', {'friendly_name': 'Garage door'})
+    await bridge.run_lock_timers(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1))
+    assert calls == ['lock', 'lock'] and ignored == ['lock']
+
+
+async def test_a_door_code_on_a_kk_home_lock(hass: HomeAssistant, aioclient_mock):
+    """KK Home keeps the window itself: the code goes on at once, says scheduled, then on; it comes off when Kinekt
+    drops it."""
+    calls = code_service(hass, 'kkhome', 'set_code', 'clear_code')
+    entry, bridge = await lock_bridge(hass, aioclient_mock)
+    await bridge.check_in(fetch=False)
+    assert sent(aioclient_mock, '/v1/home-bridge/report')[-1]['codeLocks'] == ['lock.garage_door']
+    now = datetime.datetime.now(datetime.timezone.utc)
+    code = a_code(now + datetime.timedelta(hours=1), now + datetime.timedelta(hours=6))
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': [], 'codes': [code]}))
+    assert calls == [('set', {'entity_id': 'lock.garage_door', 'code': '482915', 'name': 'Sitter', 'starts': code['startsAt'], 'ends': code['endsAt']})]
+    assert sent(aioclient_mock, '/v1/home-bridge/locks/codes/report') == [{'codeId': DOOR_CODE, 'entityId': 'lock.garage_door', 'state': 'scheduled'}]
+    # Its start: on. Nothing is sent to the lock again.
+    await bridge.run_codes(now + datetime.timedelta(hours=1, minutes=1))
+    await bridge.flush_code_reports()
+    assert sent(aioclient_mock, '/v1/home-bridge/locks/codes/report')[-1] == {'codeId': DOOR_CODE, 'entityId': 'lock.garage_door', 'state': 'on'}
+    assert len(calls) == 1
+    # Removed in Kinekt: off the lock, by its slot.
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': [], 'codes': []}))
+    assert calls[-1] == ('clear', {'entity_id': 'lock.garage_door', 'slot': 7})
+    assert sent(aioclient_mock, '/v1/home-bridge/locks/codes/report')[-1] == {'codeId': DOOR_CODE, 'entityId': 'lock.garage_door', 'state': 'off'}
+    assert bridge.ledger['codesOn'] == {}
+
+
+async def test_a_door_code_on_a_z_wave_lock_uses_the_slots_given(hass: HomeAssistant, aioclient_mock):
+    calls = code_service(hass, 'zwave_js', 'set_lock_usercode', 'clear_lock_usercode')
+    entry, bridge = await lock_bridge(hass, aioclient_mock, platform='zwave_js')
+    now = datetime.datetime.now(datetime.timezone.utc)
+    code = a_code(now + datetime.timedelta(hours=1), now + datetime.timedelta(hours=3))
+    # No slots given: this lock can't take a code from Kinekt, and nothing touches it.
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': [], 'codes': [code]}))
+    assert calls == []
+    assert sent(aioclient_mock, '/v1/home-bridge/locks/codes/report')[-1]['state'] == 'unsupported'
+
+    # The family gives Kinekt slots 20 to 21 in the options.
+    flow = await hass.config_entries.options.async_init(entry.entry_id)
+    bad = await hass.config_entries.options.async_configure(flow['flow_id'], {CONF_ALLOW_LOCKS: True, CONF_CODE_SLOTS: '0-900'})
+    assert bad['errors'] == {CONF_CODE_SLOTS: 'bad_slots'}
+    await hass.config_entries.options.async_configure(bad['flow_id'], {CONF_ALLOW_LOCKS: True, CONF_CODE_SLOTS: '20-21'})
+    await hass.async_block_till_done()
+    assert bridge.code_slots == [20, 21]
+    # Before its start: scheduled, not on the lock.
+    await bridge.run_codes(now + datetime.timedelta(minutes=30))
+    assert calls == []
+    assert bridge.ledger['codeReports'][-1]['state'] == 'scheduled' or sent(aioclient_mock, '/v1/home-bridge/locks/codes/report')[-1]['state'] == 'scheduled'
+    # At its start: in the first slot given. At its end: off again.
+    await bridge.run_codes(now + datetime.timedelta(hours=1, seconds=5))
+    assert calls == [('set', {'entity_id': 'lock.garage_door', 'code_slot': 20, 'usercode': '482915'})]
+    await bridge.run_codes(now + datetime.timedelta(hours=3, seconds=5))
+    assert calls[-1] == ('clear', {'entity_id': 'lock.garage_door', 'code_slot': 20})
+
+
+async def test_locks_from_kinekt_turned_off_take_its_codes_off(hass: HomeAssistant, aioclient_mock):
+    calls = code_service(hass, 'kkhome', 'set_code', 'clear_code')
+    entry, bridge = await lock_bridge(hass, aioclient_mock)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': [],
+                                                  'codes': [a_code(now - datetime.timedelta(minutes=5), now + datetime.timedelta(hours=2))]}))
+    assert [c[0] for c in calls] == ['set']
+    flow = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(flow['flow_id'], {CONF_ALLOW_LOCKS: False})
+    await hass.async_block_till_done()
+    assert [c[0] for c in calls] == ['set', 'clear']
+
+
+def test_kinekt_timer_and_code_settings_are_checked():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    good = {'commands': [], 'timezone': 'America/Denver', 'codes': [a_code(now, now + datetime.timedelta(hours=1))],
+            'timers': [{'id': TIMER_AT, 'kind': 'at', 'entityIds': ['lock.front_door'], 'at': {'kind': 'sunset', 'offsetMinutes': 30}, 'days': [5, 6]},
+                       {'id': TIMER_AFTER, 'kind': 'after', 'entityIds': ['lock.front_door'], 'minutes': 5}]}
+    clean = logic.validate_locks(good)
+    assert [t['kind'] for t in clean['timers']] == ['at', 'after'] and clean['codes'][0]['code'] == '482915'
+    for bad in [
+        {**good, 'timers': [{'id': TIMER_AT, 'kind': 'at', 'entityIds': ['light.porch'], 'at': {'kind': 'time', 'time': '22:00'}, 'days': [1]}]},
+        {**good, 'timers': [{'id': TIMER_AFTER, 'kind': 'after', 'entityIds': ['lock.front_door'], 'minutes': 0}]},
+        {**good, 'timers': [{'id': TIMER_AFTER, 'kind': 'unlock', 'entityIds': ['lock.front_door'], 'minutes': 5}]},
+        {**good, 'codes': [dict(a_code(now, now + datetime.timedelta(hours=1)), code='12ab')]},
+        {**good, 'codes': [a_code(now, now - datetime.timedelta(hours=1))]},
+        {**good, 'codes': [a_code(now, now + datetime.timedelta(hours=1), entities=('switch.porch',))]},
+        {**good, 'timezone': 'Mars/Olympus'},
+    ]:
+        with pytest.raises(logic.BridgeError):
+            logic.validate_locks(bad)
+    assert logic.parse_slots('20-25') == [20, 21, 22, 23, 24, 25]
+    assert logic.parse_slots(' 20, 21,30 ') == [20, 21, 30]
+    assert logic.parse_slots('') == []
+    for bad in ('0-3', 'a', '1-300', '5-2', '1-60'):
+        with pytest.raises(ValueError):
+            logic.parse_slots(bad)
+
+
+# 1.6: unlock windows (#431).
+WINDOW = '7d2b8f3c-0000-4000-8000-0000000000f3'
+
+
+def passage_service(hass):
+    """kkhome.set_passage_mode: on unlocks (as the real lock does); off leaves the lock as it is."""
+    calls = []
+
+    async def handle(call):
+        calls.append(call.data['on'])
+        if call.data['on']:
+            hass.states.async_set('lock.garage_door', 'unlocked', {'friendly_name': 'Garage door'})
+    hass.services.async_register('kkhome', 'set_passage_mode', handle)
+    return calls
+
+
+def a_window(start, end, entities=('lock.garage_door',)):
+    return {'id': WINDOW, 'kind': 'open', 'entityIds': list(entities), 'days': [1, 2, 3, 4, 5, 6, 7],
+            'at': {'kind': 'time', 'time': start.astimezone(DENVER).strftime('%H:%M')}, 'until': {'kind': 'time', 'time': end.astimezone(DENVER).strftime('%H:%M')}}
+
+
+async def test_an_unlock_window_on_a_kk_home_lock_uses_passage_mode(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await lock_bridge(hass, aioclient_mock)
+    passage, calls = passage_service(hass), lock_service(hass, 'lock.garage_door')
+    await bridge.check_in(fetch=False)
+    assert 'unlock-windows' in sent(aioclient_mock, '/v1/home-bridge/report')[-1]['features']
+    now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
+    end = now + datetime.timedelta(hours=2)
+    timers = [a_window(now, end), {'id': TIMER_AFTER, 'kind': 'after', 'entityIds': ['lock.garage_door'], 'minutes': 10}]
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': timers, 'codes': []}))
+    # Its start: Passage Mode on (it unlocks, and the lock won't lock itself), and the owners hear it.
+    assert passage == [True] and calls == []
+    report = sent(aioclient_mock, '/v1/home-bridge/locks/windows/report')[-1]
+    assert {k: report[k] for k in ('timerId', 'event', 'entityIds')} == {'timerId': WINDOW, 'event': 'opened', 'entityIds': ['lock.garage_door']}
+    # Mid-window: the "lock again after 10 min" timer leaves it alone, and nothing opens twice.
+    await bridge.run_windows(now + datetime.timedelta(minutes=5))
+    await bridge.run_lock_timers(now + datetime.timedelta(minutes=30))
+    assert passage == [True] and calls == []
+    # Its end: Passage Mode off, then locked; checked a minute and a half later, no news is good news.
+    await bridge.run_windows(end + datetime.timedelta(seconds=5))
+    assert passage == [True, False] and calls == ['lock']
+    await bridge.run_windows(end + datetime.timedelta(minutes=2))
+    await bridge.flush_window_reports()
+    assert len(sent(aioclient_mock, '/v1/home-bridge/locks/windows/report')) == 1
+    assert bridge.ledger['windowsOpen'] == {} and bridge.ledger['windowsClosing'] == {}
+    # The next minute of the same day: not again.
+    await bridge.run_windows(now + datetime.timedelta(minutes=3))
+    assert passage == [True, False]
+
+
+async def test_an_unlock_window_paused_locks_and_a_door_that_wont_lock_is_told(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await lock_bridge(hass, aioclient_mock, platform='zwave_js')
+    calls = []
+
+    async def handle(call):
+        calls.append(call.service)
+        if call.service == 'unlock':
+            hass.states.async_set('lock.garage_door', 'unlocked', {'friendly_name': 'Garage door'})
+    hass.services.async_register('lock', 'lock', handle)
+    hass.services.async_register('lock', 'unlock', handle)
+    now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
+    window = a_window(now, now + datetime.timedelta(hours=3))
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': [window], 'codes': []}))
+    assert calls == ['unlock']
+    # Paused in Kinekt (it isn't sent any more): locked now, and the lock (stuck open) is tried again, then told.
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': [], 'codes': []}))
+    assert calls == ['unlock', 'lock']
+    later = datetime.datetime.now(datetime.timezone.utc)
+    await bridge.run_windows(later + datetime.timedelta(seconds=100))
+    assert calls == ['unlock', 'lock', 'lock']
+    await bridge.run_windows(later + datetime.timedelta(seconds=200))
+    await bridge.flush_window_reports()
+    told = sent(aioclient_mock, '/v1/home-bridge/locks/windows/report')
+    assert [r['event'] for r in told] == ['opened', 'not_locked'] and told[-1]['entityIds'] == ['lock.garage_door']
+    # Resumed the same day: it doesn't open again until tomorrow.
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': [window], 'codes': []}))
+    assert calls.count('unlock') == 1
+
+
+async def test_an_unlock_window_never_opens_late_and_ends_when_locks_are_turned_off(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await lock_bridge(hass, aioclient_mock)
+    passage, calls = passage_service(hass), lock_service(hass, 'lock.garage_door')
+    now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
+    # Started 20 minutes ago (Home Assistant was off): stays locked.
+    late = a_window(now - datetime.timedelta(minutes=20), now + datetime.timedelta(hours=1))
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': [late], 'codes': []}))
+    assert passage == [] and calls == []
+    # One starting now opens; the family turns locks from Kinekt off: Passage Mode off and locked, at once.
+    await bridge.take_locks(logic.validate_locks({'commands': [], 'timezone': 'America/Denver', 'timers': [dict(a_window(now, now + datetime.timedelta(hours=1)), id=TIMER_AT)], 'codes': []}))
+    assert passage == [True]
+    flow = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(flow['flow_id'], {CONF_ALLOW_LOCKS: False})
+    await hass.async_block_till_done()
+    assert passage == [True, False] and calls == ['lock']
+
+
+def test_unlock_window_settings_are_checked():
+    good = {'commands': [], 'timezone': 'America/Denver', 'codes': [], 'timers': [
+        {'id': WINDOW, 'kind': 'open', 'entityIds': ['lock.garage_door'], 'days': [1, 2, 3, 4, 5],
+         'at': {'kind': 'sunrise', 'offsetMinutes': 0}, 'until': {'kind': 'time', 'time': '21:00'}}]}
+    assert logic.validate_locks(good)['timers'][0]['until'] == {'kind': 'time', 'time': '21:00'}
+    for bad in [{**good['timers'][0], 'until': None}, {**good['timers'][0], 'until': {'kind': 'time', 'time': '25:00'}},
+                {**good['timers'][0], 'entityIds': ['switch.porch']}]:
+        with pytest.raises(logic.BridgeError):
+            logic.validate_locks({**good, 'timers': [bad]})
+    # 9 PM to 6 AM ends the next morning.
+    timer = {'at': {'kind': 'time', 'time': '21:00'}, 'until': {'kind': 'time', 'time': '06:00'}}
+    start, end = logic.window_span(timer, datetime.date(2026, 11, 22), 'America/Denver', None)
+    assert (end - start) == datetime.timedelta(hours=9)
+
+
+# 1.7 (#436): TVs. TK's living room: a Roku Premiere (on, apps, keys, search) and a Samsung (volume to the soundbar, off).
+TV = '7d2b8f3c-0000-4000-8000-0000000000e1'
+BEDTIME = '7d2b8f3c-0000-4000-8000-0000000000e2'
+PRESS = ['7d2b8f3c-0000-4000-8000-0000000000d%d' % i for i in range(1, 9)]
+ROKU, SAMSUNG = 'media_player.living_room_roku', 'media_player.samsung_tv'
+
+
+async def take(bridge, tvs):
+    """What /wait said about TVs, and every press in it run (1.7.2: they run beside the rest)."""
+    await bridge.take_tvs(tvs)
+    await bridge.tv_presses_done()
+
+
+async def tv_bridge(hass, aioclient_mock, roku_host=None):
+    """The Roku and the Samsung, each with its remote on the same device, shared with the family. `roku_host`: the
+    Roku integration's address (1.7.2 opens shows on it)."""
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    devices, entities = dr.async_get(hass), er.async_get(hass)
+    for platform, unique, media, remote in (('roku', 'roku-1', 'living_room_roku', 'living_room_roku'), ('samsungtv', 'tv-1', 'samsung_tv', 'samsung_tv')):
+        owner = MockConfigEntry(domain=platform, unique_id=unique, data={'host': roku_host} if platform == 'roku' and roku_host else {})
+        owner.add_to_hass(hass)
+        device = devices.async_get_or_create(config_entry_id=owner.entry_id, identifiers={(platform, unique)})
+        entities.async_get_or_create('media_player', platform, unique, suggested_object_id=media, device_id=device.id, config_entry=owner)
+        entities.async_get_or_create('remote', platform, unique, suggested_object_id=remote, device_id=device.id, config_entry=owner)
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set(ROKU, 'idle', {'friendly_name': 'Living room Roku', 'source': 'Home', 'app_name': 'Home', 'source_list': ['Home', 'HBO Max', 'Netflix'], 'latitude': 1})
+    hass.states.async_set(SAMSUNG, 'off', {'friendly_name': 'Samsung', 'is_volume_muted': False, 'source_list': ['TV', 'HDMI']})
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun', ROKU, SAMSUNG]})
+    entry = await setup(hass, aioclient_mock)
+    return entry, entry.runtime_data
+
+
+def tv_services(hass):
+    """The media player, remote and Roku services, recording (service, entity, data); turn_on wakes the Samsung (CEC)."""
+    calls = []
+
+    def record(domain):
+        async def handle(call):
+            data = dict(call.data)
+            entity = data.pop('entity_id')
+            entity = entity[0] if isinstance(entity, list) else entity
+            calls.append((call.service, entity, data))
+            if domain == 'media_player' and call.service in ('turn_on', 'turn_off'):
+                hass.states.async_set(SAMSUNG, 'on' if call.service == 'turn_on' else 'off', {'friendly_name': 'Samsung', 'is_volume_muted': False, 'source_list': ['TV', 'HDMI']})
+        return handle
+    for service in ('turn_on', 'turn_off', 'volume_up', 'volume_down', 'volume_mute', 'media_play_pause', 'select_source'):
+        hass.services.async_register('media_player', service, record('media_player'))
+    hass.services.async_register('remote', 'send_command', record('remote'))
+    hass.services.async_register('roku', 'search', record('roku'))
+    return calls
+
+
+def a_tv(bedtimes=(), kids_rules=False):
+    return {'id': TV, 'box': ROKU, 'screen': SAMSUNG, 'kidsRules': kids_rules, 'bedtimes': list(bedtimes)}
+
+
+def tvs_payload(commands=(), tvs=None):
+    return {'timezone': 'America/Denver', 'commands': list(commands), 'tvs': [a_tv()] if tvs is None else tvs}
+
+
+def press(n, action, **extra):
+    return {'id': PRESS[n], 'tvId': TV, 'action': action, 'expiresAt': iso(datetime.timedelta(seconds=20)), **extra}
+
+
+async def test_tvs_say_what_they_are_doing_and_nothing_more(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await tv_bridge(hass, aioclient_mock)
+    report = sent(aioclient_mock, '/v1/home-bridge/report')[-1]
+    assert 'tvs' in report['features']
+    assert report['media'] == [{'entityId': ROKU, 'app': 'Home', 'apps': ['Home', 'HBO Max', 'Netflix'], 'search': True},
+                               {'entityId': SAMSUNG, 'app': None, 'apps': ['TV', 'HDMI'], 'search': False}]
+    assert 'latitude' not in json.dumps(report)
+
+
+async def test_remote_mode_presses_go_to_the_right_device_once(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await tv_bridge(hass, aioclient_mock)
+    calls = tv_services(hass)
+    commands = [press(0, 'on'), press(1, 'volume_up'), press(2, 'mute'), press(3, 'key', key='select'), press(4, 'app', app='Netflix'),
+                press(5, 'play_pause'), press(6, 'off')]
+    await take(bridge, logic.validate_tvs(tvs_payload(commands)))
+    # On through the Roku (it wakes the TV), volume and mute through the Samsung (the soundbar), keys to the Roku's
+    # remote, the app on the Roku, off through the Samsung.
+    assert calls == [('turn_on', ROKU, {}), ('volume_up', SAMSUNG, {}), ('volume_mute', SAMSUNG, {'is_volume_muted': True}),
+                     ('send_command', 'remote.living_room_roku', {'command': ['select']}), ('select_source', ROKU, {'source': 'Netflix'}),
+                     ('media_play_pause', ROKU, {}), ('turn_off', SAMSUNG, {})]
+    assert [r['status'] for r in sent(aioclient_mock, '/v1/home-bridge/tvs/report')] == ['done'] * 7
+    # The same presses again (Kinekt hasn't heard yet): nothing twice. An old press and an app it doesn't have: never.
+    await take(bridge, logic.validate_tvs(tvs_payload(commands + [dict(press(7, 'app', app='Hulu'))])))
+    assert len(calls) == 7 and sent(aioclient_mock, '/v1/home-bridge/tvs/report')[-1] == {'commandId': PRESS[7], 'status': 'failed'}
+    old = dict(press(0, 'on'), id='7d2b8f3c-0000-4000-8000-0000000000d9', expiresAt=iso(datetime.timedelta(seconds=-1)))
+    await take(bridge, logic.validate_tvs(tvs_payload([old])))
+    assert len(calls) == 7
+
+
+async def test_watch_turns_the_tv_on_and_opens_the_app(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await tv_bridge(hass, aioclient_mock)
+    calls = tv_services(hass)
+    # The Roku's address isn't known here, so not the show itself, even with its id: its app (1.7.5; Roku's search
+    # can't launch anything since Roku OS 12.5).
+    await take(bridge, logic.validate_tvs(tvs_payload([press(0, 'watch', search='Lanterns', app='HBO Max')])))
+    assert calls == [('turn_on', ROKU, {}), ('select_source', ROKU, {'source': 'HBO Max'})]
+    await take(bridge, logic.validate_tvs(tvs_payload([press(1, 'watch', search='FROM', app='Netflix', contentId='81231974')])))
+    assert calls[-1] == ('select_source', ROKU, {'source': 'Netflix'})
+    # No app at all: Roku's search for it.
+    await take(bridge, logic.validate_tvs(tvs_payload([press(2, 'watch', search='Lanterns')])))
+    assert calls[-1] == ('search', ROKU, {'keyword': 'Lanterns'})
+
+
+ROKU_APPS = ('<?xml version="1.0"?><apps><app id="12" type="appl" version="5.1">Netflix</app><app id="61322" type="appl">HBO Max</app>'
+             '<app id="13" type="appl">Prime Video</app><app id="551012" type="appl">Apple TV</app>'
+             '<app id="593099" type="appl">Peacock TV</app><app id="31440" type="appl">Paramount Plus</app></apps>')
+
+
+async def test_watch_opens_the_show_in_its_app_on_a_roku(hass: HomeAssistant, aioclient_mock):
+    # 1.7.5 (#496; TK, Dec 2: "watch still brings up search in roku"): Roku OS 12.5+ can't launch from its search, so a
+    # show Kinekt knows the Netflix id of opens by the app's deep link; one it doesn't opens the app.
+    entry, bridge = await tv_bridge(hass, aioclient_mock, roku_host='10.0.0.203')
+    calls = tv_services(hass)
+    aioclient_mock.get('http://10.0.0.203:8060/query/apps', text=ROKU_APPS)
+    aioclient_mock.post('http://10.0.0.203:8060/launch/12', text='')
+    await take(bridge, logic.validate_tvs(tvs_payload([press(0, 'watch', search='FROM', app='Netflix', contentId='81231974')])))
+    assert calls == [('turn_on', ROKU, {})]
+    launched = [c for c in aioclient_mock.mock_calls if c[0] == 'POST' and c[1].path == '/launch/12']
+    assert len(launched) == 1 and dict(launched[0][1].query) == {'contentId': '81231974', 'mediaType': 'series'}
+    assert not [c for c in aioclient_mock.mock_calls if c[1].path == '/search/browse']
+    assert sent(aioclient_mock, '/v1/home-bridge/tvs/report')[-1] == {'commandId': PRESS[0], 'status': 'done'}
+    # No id: the app, not Roku's search.
+    await take(bridge, logic.validate_tvs(tvs_payload([press(1, 'watch', search='Lanterns', app='Netflix')])))
+    assert calls[-1] == ('select_source', ROKU, {'source': 'Netflix'})
+    assert len([c for c in aioclient_mock.mock_calls if c[1].path == '/launch/12']) == 1
+    # An app the Roku doesn't list: its search instead.
+    await take(bridge, logic.validate_tvs(tvs_payload([press(2, 'watch', search='Wednesday', app='Hulu')])))
+    assert calls[-1] == ('search', ROKU, {'keyword': 'Wednesday'})
+    # 1.7.6 (#501; TK's Roku, Dec 3): Prime Video by Amazon's id, the Apple TV app by the show's whole address.
+    aioclient_mock.post('http://10.0.0.203:8060/launch/13', text='')
+    aioclient_mock.post('http://10.0.0.203:8060/launch/551012', text='')
+    await take(bridge, logic.validate_tvs(tvs_payload([press(3, 'watch', search='The Boys', app='Prime Video', contentId='B07QQQ52B3')])))
+    prime = [c for c in aioclient_mock.mock_calls if c[0] == 'POST' and c[1].path == '/launch/13']
+    assert len(prime) == 1 and dict(prime[0][1].query) == {'contentId': 'B07QQQ52B3', 'mediaType': 'series'}
+    apple_show = 'https://tv.apple.com/show/umc.cmc.455js879szmdywutf3qjewagm'
+    await take(bridge, logic.validate_tvs(tvs_payload([press(4, 'watch', search='The Office', app='Apple TV', contentId=apple_show)])))
+    apple = [c for c in aioclient_mock.mock_calls if c[0] == 'POST' and c[1].path == '/launch/551012']
+    assert len(apple) == 1 and dict(apple[0][1].query) == {'contentId': apple_show, 'mediaType': 'series'}
+    # 1.7.7 (#502; TK's Roku, Dec 3): Paramount+ and Peacock by an episode's id, any plain id.
+    aioclient_mock.post('http://10.0.0.203:8060/launch/593099', text='')
+    await take(bridge, logic.validate_tvs(tvs_payload([press(5, 'watch', search='The Office', app='Peacock TV', contentId='GMO_00000000001657_01')])))
+    peacock = [c for c in aioclient_mock.mock_calls if c[0] == 'POST' and c[1].path == '/launch/593099']
+    assert len(peacock) == 1 and dict(peacock[0][1].query) == {'contentId': 'GMO_00000000001657_01', 'mediaType': 'series'}
+    assert logic.validate_tvs(tvs_payload([press(6, 'watch', search='Star Trek', app='Paramount Plus', contentId='vnDpwO4ZpMxZzKbgJUmXIGhESkEKD6mD')]))['commands'][0]['contentId'] == 'vnDpwO4ZpMxZzKbgJUmXIGhESkEKD6mD'
+    # An id goes only with ▶ Watch and its app, and only a plain one.
+    for bad in ({'action': 'app', 'app': 'Netflix', 'contentId': '81231974'}, {'action': 'watch', 'search': 'FROM', 'contentId': '81231974'},
+                {'action': 'watch', 'search': 'FROM', 'app': 'Netflix', 'contentId': '8123/../x'},
+                {'action': 'watch', 'search': 'FROM', 'app': 'Netflix', 'contentId': '1234'},
+                {'action': 'watch', 'search': 'FROM', 'app': 'Netflix', 'contentId': 'x' * 201},
+                {'action': 'watch', 'search': 'FROM', 'app': 'Apple TV', 'contentId': apple_show + '&x=1'},
+                {'action': 'watch', 'search': 'FROM', 'app': 'Apple TV', 'contentId': apple_show + '?x=1'},
+                {'action': 'watch', 'search': 'FROM', 'app': 'Peacock', 'contentId': 'GMO 1'},
+                {'action': 'watch', 'search': 'FROM', 'app': 'Peacock', 'contentId': '-GMO_00000000001657_01'}):
+        with pytest.raises(logic.BridgeError):
+            logic.validate_tvs(tvs_payload([press(3, **bad)]))
+
+
+PHILIPS = 'media_player.philips_4k_tv'
+
+
+async def test_an_android_tv_opens_apps_and_shows_by_link(hass: HomeAssistant, aioclient_mock):
+    # 1.8.0 (#503; TK's Philips, Dec 4): Home Assistant's Android TV Remote. Keys by Android's names, apps by package
+    # (it lists none, so Kinekt offers the common ones) and ▶ Watch, by an address the app owns.
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    owner = MockConfigEntry(domain='androidtv_remote', unique_id='f3:2d:29:2d:6a')
+    owner.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(config_entry_id=owner.entry_id, identifiers={('androidtv_remote', 'philips')})
+    for domain in ('media_player', 'remote'):
+        er.async_get(hass).async_get_or_create(domain, 'androidtv_remote', 'philips', suggested_object_id='philips_4k_tv', device_id=device.id, config_entry=owner)
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set(PHILIPS, 'on', {'friendly_name': 'PHILIPS 4k TV', 'app_id': 'com.wbd.stream', 'app_name': 'com.wbd.stream', 'is_volume_muted': False})
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun', PHILIPS]})
+    entry = await setup(hass, aioclient_mock)
+    bridge = entry.runtime_data
+    report = sent(aioclient_mock, '/v1/home-bridge/report')[-1]
+    assert report['media'] == [{'entityId': PHILIPS, 'app': 'HBO Max', 'apps': list(logic.ANDROID_APPS), 'search': False, 'links': True}]
+    # An app Kinekt doesn't know is named by nobody, not by its package.
+    assert logic.project_media(PHILIPS, 'on', {'app_id': 'com.mediatek.wwtv.tvcenter', 'app_name': 'com.mediatek.wwtv.tvcenter'}, 'androidtv_remote')['app'] is None
+    calls = []
+
+    async def handle(call):
+        data = dict(call.data)
+        entity = data.pop('entity_id')
+        calls.append((call.service, entity[0] if isinstance(entity, list) else entity, data))
+    for service in ('turn_on', 'turn_off', 'volume_up', 'play_media'):
+        hass.services.async_register('media_player', service, handle)
+    hass.services.async_register('remote', 'send_command', handle)
+    tv = {'id': TV, 'box': None, 'screen': PHILIPS, 'kidsRules': False, 'bedtimes': []}
+    lanterns = 'https://play.hbomax.com/show/8c11d041-6b71-4e54-8369-fdb310e063b8'
+    office = 'https://www.peacocktv.com/deeplink?deeplinkData=%7B%22providerSeriesId%22%3A%224902514835143843112%22%2C%22type%22%3A%22SERIES%22%2C%22action%22%3A%22PDP%22%7D'
+    commands = [press(0, 'key', key='select'), press(1, 'app', app='Netflix'), press(2, 'watch', search='Lanterns', app='HBO Max', link=lanterns),
+                press(3, 'watch', search='The Office', app='Peacock', link=office), press(4, 'watch', search='FROM', app='Netflix'), press(5, 'volume_up')]
+    await take(bridge, logic.validate_tvs(tvs_payload(commands, tvs=[tv])))
+    assert calls == [('send_command', 'remote.philips_4k_tv', {'command': ['DPAD_CENTER']}),
+                     ('play_media', PHILIPS, {'media_content_type': 'url', 'media_content_id': 'https://www.netflix.com/browse'}),
+                     ('play_media', PHILIPS, {'media_content_type': 'url', 'media_content_id': lanterns}),
+                     ('play_media', PHILIPS, {'media_content_type': 'url', 'media_content_id': office}),
+                     ('play_media', PHILIPS, {'media_content_type': 'url', 'media_content_id': 'https://www.netflix.com/browse'}),
+                     ('volume_up', PHILIPS, {})]
+    # An app Kinekt doesn't know: nothing opens.
+    await take(bridge, logic.validate_tvs(tvs_payload([press(6, 'app', app='Crunchyroll')], tvs=[tv])))
+    assert len(calls) == 6 and sent(aioclient_mock, '/v1/home-bridge/tvs/report')[-1] == {'commandId': PRESS[6], 'status': 'failed'}
+    # A link goes only with ▶ Watch, only https, only to the apps' own sites.
+    for bad in ({'action': 'app', 'app': 'Netflix', 'link': lanterns}, {'action': 'watch', 'search': 'x', 'link': 'http://play.hbomax.com/show/x'},
+                {'action': 'watch', 'search': 'x', 'link': 'https://evil.example/show'}, {'action': 'watch', 'search': 'x', 'link': 'https://play.hbomax.com.evil.example/x'},
+                {'action': 'watch', 'search': 'x', 'link': 'intent://x#Intent;end'}, {'action': 'watch', 'search': 'x', 'link': lanterns + ' x'},
+                {'action': 'watch', 'search': 'x', 'link': 'https://play.hbomax.com/' + 'x' * 600}):
+        with pytest.raises(logic.BridgeError):
+            logic.validate_tvs(tvs_payload([press(3, **bad)], tvs=[tv]))
+
+
+async def test_typing_on_a_roku_and_an_android_tv(hass: HomeAssistant, aioclient_mock):
+    # 1.9.0 (#504; TK, Dec 4: "use the phone keyboard"): a Roku types each letter (ECP Lit_), an Android TV takes the
+    # words through its Android TV Remote connection; ⌫ and Enter are keys. Not on a TV that can't.
+    entry, bridge = await tv_bridge(hass, aioclient_mock, roku_host='10.0.0.203')
+    calls = tv_services(hass)
+    aioclient_mock.post(re.compile(r'http://10\.0\.0\.203:8060/keypress/Lit_.*'), text='')
+    await take(bridge, logic.validate_tvs(tvs_payload([press(0, 'text', text='The Office & co'), press(1, 'key', key='enter'), press(2, 'key', key='backspace')])))
+    import urllib.parse
+    typed = [str(c[1]).split('/keypress/Lit_')[1] for c in aioclient_mock.mock_calls if c[0] == 'POST' and '/keypress/Lit_' in str(c[1])]
+    assert [urllib.parse.unquote(t) for t in typed] == list('The Office & co'), typed
+    assert calls == [('send_command', 'remote.living_room_roku', {'command': ['enter']}), ('send_command', 'remote.living_room_roku', {'command': ['backspace']})]
+    assert [r['status'] for r in sent(aioclient_mock, '/v1/home-bridge/tvs/report')][-3:] == ['done'] * 3
+    # The Samsung alone can't be typed on.
+    samsung = {'id': TV, 'box': None, 'screen': SAMSUNG, 'kidsRules': False, 'bedtimes': []}
+    await take(bridge, logic.validate_tvs(tvs_payload([press(3, 'text', text='x')], tvs=[samsung])))
+    assert sent(aioclient_mock, '/v1/home-bridge/tvs/report')[-1] == {'commandId': PRESS[3], 'status': 'failed'}
+    # An Android TV: through Home Assistant's own connection to it.
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    owner = MockConfigEntry(domain='androidtv_remote', unique_id='atv')
+    owner.add_to_hass(hass)
+    sent_text = []
+    owner.runtime_data = type('Api', (), {'send_text': lambda self, text: sent_text.append(text)})()
+    device = dr.async_get(hass).async_get_or_create(config_entry_id=owner.entry_id, identifiers={('androidtv_remote', 'atv')})
+    er.async_get(hass).async_get_or_create('media_player', 'androidtv_remote', 'atv', suggested_object_id='philips_4k_tv', device_id=device.id, config_entry=owner)
+    hass.states.async_set(PHILIPS, 'on', {})
+    philips = {'id': TV, 'box': None, 'screen': PHILIPS, 'kidsRules': False, 'bedtimes': []}
+    bridge.selected = list(bridge.selected) + [PHILIPS]
+    await take(bridge, logic.validate_tvs(tvs_payload([press(4, 'text', text='Lanterns')], tvs=[philips])))
+    assert sent_text == ['Lanterns'] and sent(aioclient_mock, '/v1/home-bridge/tvs/report')[-1] == {'commandId': PRESS[4], 'status': 'done'}
+    # Text only with typing; letters, not control characters; 80 at most.
+    for bad in ({'action': 'text'}, {'action': 'text', 'text': ''}, {'action': 'text', 'text': 'a\nb'}, {'action': 'text', 'text': 'x' * 81},
+                {'action': 'key', 'key': 'enter', 'text': 'x'}, {'action': 'text', 'text': 5}):
+        with pytest.raises(logic.BridgeError):
+            logic.validate_tvs(tvs_payload([press(5, **bad)]))
+
+
+async def test_a_slow_tv_holds_up_nothing(hass: HomeAssistant, aioclient_mock, monkeypatch):
+    # 1.7.2 (TK, Nov 24: presses after the TV went off never ran): a press runs beside the rest, at most TV_PRESS_SECONDS,
+    # and the ones behind it still run.
+    from custom_components.kinekt import const
+    monkeypatch.setattr(const, 'TV_PRESS_SECONDS', 0.2)
+    entry, bridge = await tv_bridge(hass, aioclient_mock)
+    calls = tv_services(hass)
+    stuck = asyncio.Event()
+
+    async def never(call):
+        calls.append(('turn_on', ROKU, {}))
+        await stuck.wait()
+    hass.services.async_register('media_player', 'turn_on', never)
+    await asyncio.wait_for(bridge.take_tvs(logic.validate_tvs(tvs_payload([press(0, 'on'), press(1, 'volume_up')]))), 0.1)
+    await bridge.tv_presses_done()
+    assert calls == [('turn_on', ROKU, {}), ('volume_up', SAMSUNG, {})]
+    assert [r['status'] for r in sent(aioclient_mock, '/v1/home-bridge/tvs/report')] == ['failed', 'done']
+    stuck.set()
+    # Whatever a TV's integration raises: that press failed, the next still runs.
+    async def broken(call):
+        raise RuntimeError('synthetic')
+    hass.services.async_register('media_player', 'media_play_pause', broken)
+    await take(bridge, logic.validate_tvs(tvs_payload([press(2, 'play_pause'), press(3, 'volume_down')])))
+    assert [r['status'] for r in sent(aioclient_mock, '/v1/home-bridge/tvs/report')][-2:] == ['failed', 'done']
+
+
+def test_roku_addresses_and_channels_are_checked():
+    assert logic.roku_host('10.0.0.203') == '10.0.0.203' and logic.roku_host('roku.local') == 'roku.local'
+    assert logic.roku_host('10.0.0.203/evil') is None and logic.roku_host(None) is None and logic.roku_host('') is None
+    assert logic.roku_channel(ROKU_APPS, 'Netflix') == '12' and logic.roku_channel(ROKU_APPS, 'hbo max') == '61322'
+    assert logic.roku_channel(ROKU_APPS, 'Hulu') is None and logic.roku_channel(None, 'Netflix') is None
+
+
+async def test_a_samsung_key_uses_its_own_names(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await tv_bridge(hass, aioclient_mock)
+    calls = tv_services(hass)
+    alone = {'id': TV, 'box': None, 'screen': SAMSUNG, 'kidsRules': False, 'bedtimes': []}
+    await take(bridge, logic.validate_tvs(tvs_payload([press(0, 'key', key='back'), press(1, 'key', key='replay')], tvs=[alone])))
+    # Back is KEY_RETURN on a Samsung; it has no Replay, so that one fails.
+    assert calls == [('send_command', 'remote.samsung_tv', {'command': ['KEY_RETURN']})]
+    assert [r['status'] for r in sent(aioclient_mock, '/v1/home-bridge/tvs/report')] == ['done', 'failed']
+
+
+async def test_bedtime_turns_it_off_and_kids_rules_keep_it_off(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await tv_bridge(hass, aioclient_mock)
+    calls = tv_services(hass)
+    hass.states.async_set(SAMSUNG, 'on', {'friendly_name': 'Samsung'})
+    now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
+    local = now.astimezone(DENVER)
+    bedtime = {'id': BEDTIME, 'off': local.strftime('%H:%M'), 'until': (local + datetime.timedelta(hours=9)).strftime('%H:%M'), 'days': [1, 2, 3, 4, 5, 6, 7], 'pausedOn': None}
+    await bridge.take_tvs(logic.validate_tvs(tvs_payload(tvs=[a_tv([bedtime], kids_rules=True)])))
+    await bridge.run_tv_bedtimes(now + datetime.timedelta(seconds=5))
+    assert calls == [('turn_off', SAMSUNG, {})]
+    # Turned back on a minute later (kids' rules): off again; not again within the minute; then again.
+    hass.states.async_set(SAMSUNG, 'on', {'friendly_name': 'Samsung'})
+    await bridge.run_tv_bedtimes(now + datetime.timedelta(minutes=2))
+    await bridge.run_tv_bedtimes(now + datetime.timedelta(minutes=2, seconds=30))
+    assert calls == [('turn_off', SAMSUNG, {})] * 2
+    hass.states.async_set(SAMSUNG, 'on', {'friendly_name': 'Samsung'})
+    await bridge.run_tv_bedtimes(now + datetime.timedelta(minutes=3, seconds=30))
+    assert len(calls) == 3
+    # Kids' rules off: bedtime turns it off once, and then it stays on if someone wants it.
+    calls.clear()
+    other = dict(bedtime, id='7d2b8f3c-0000-4000-8000-0000000000e3')
+    hass.states.async_set(SAMSUNG, 'on', {'friendly_name': 'Samsung'})
+    await bridge.take_tvs(logic.validate_tvs(tvs_payload(tvs=[a_tv([other], kids_rules=False)])))
+    await bridge.run_tv_bedtimes(now + datetime.timedelta(minutes=1))
+    hass.states.async_set(SAMSUNG, 'on', {'friendly_name': 'Samsung'})
+    await bridge.run_tv_bedtimes(now + datetime.timedelta(minutes=5))
+    assert calls == [('turn_off', SAMSUNG, {})]
+
+
+async def test_a_paused_night_leaves_the_tv_alone(hass: HomeAssistant, aioclient_mock):
+    entry, bridge = await tv_bridge(hass, aioclient_mock)
+    calls = tv_services(hass)
+    hass.states.async_set(SAMSUNG, 'on', {'friendly_name': 'Samsung'})
+    now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
+    local = now.astimezone(DENVER)
+    bedtime = {'id': BEDTIME, 'off': local.strftime('%H:%M'), 'until': (local + datetime.timedelta(hours=9)).strftime('%H:%M'), 'days': [1, 2, 3, 4, 5, 6, 7],
+               'pausedOn': local.date().isoformat()}
+    await bridge.take_tvs(logic.validate_tvs(tvs_payload(tvs=[a_tv([bedtime], kids_rules=True)])))
+    await bridge.run_tv_bedtimes(now + datetime.timedelta(minutes=1))
+    await bridge.run_tv_bedtimes(now + datetime.timedelta(minutes=5))
+    assert calls == []
+
+
+def test_kinekt_tv_settings_are_checked():
+    good = tvs_payload([press(0, 'key', key='up')], [a_tv([{'id': BEDTIME, 'off': '21:30', 'until': '07:00', 'days': [7, 1], 'pausedOn': None}], True)])
+    clean = logic.validate_tvs(good)
+    assert clean['tvs'][0]['bedtimes'][0]['days'] == [1, 7] and clean['commands'][0]['key'] == 'up'
+    assert logic.validate_tvs(None) == {'timezone': None, 'commands': [], 'tvs': None}
+    bad = [
+        tvs_payload([press(0, 'key', key='power')]),  # not a key Kinekt sends
+        tvs_payload([press(0, 'reboot')]),
+        tvs_payload([press(0, 'app')]),  # an app with no name
+        tvs_payload([dict(press(0, 'on'), tvId='7d2b8f3c-0000-4000-8000-00000000ffff')]),  # a TV it wasn't told about
+        tvs_payload(tvs=[dict(a_tv(), box='light.porch')]),  # only media players
+        tvs_payload(tvs=[dict(a_tv(), box=None, screen=None)]),
+        tvs_payload(tvs=[a_tv([{'id': BEDTIME, 'off': '21:30', 'until': '21:30', 'days': [1], 'pausedOn': None}])]),
+        tvs_payload(tvs=[a_tv([{'id': BEDTIME, 'off': '25:00', 'until': '07:00', 'days': [1], 'pausedOn': None}])]),
+        tvs_payload([press(0, 'watch', search='Lanterns\n')]),
+    ]
+    for payload in bad:
+        with pytest.raises(logic.BridgeError):
+            logic.validate_tvs(payload)
+
+
+def test_bedtime_nights_match_kinekt():
+    """The same nights as packages/domain/src/home-tvs.ts: a 9:30 PM bedtime on Sundays is kept off until 7 AM Monday;
+    a 12:30 AM one is kept off until 7 AM the same morning."""
+    tv = a_tv([{'id': BEDTIME, 'off': '21:30', 'until': '07:00', 'days': [7], 'pausedOn': None}], True)
+    sunday = datetime.datetime(2026, 11, 22, 21, 31, tzinfo=DENVER)
+    assert logic.kept_off(tv, sunday, 'America/Denver') == datetime.datetime(2026, 11, 23, 7, 0, tzinfo=DENVER)
+    assert logic.kept_off(tv, sunday + datetime.timedelta(hours=9, minutes=30), 'America/Denver') is None
+    assert logic.kept_off(tv, sunday - datetime.timedelta(minutes=2), 'America/Denver') is None
+    late = a_tv([{'id': BEDTIME, 'off': '00:30', 'until': '07:00', 'days': [1], 'pausedOn': None}], True)
+    assert logic.kept_off(late, datetime.datetime(2026, 11, 23, 3, 0, tzinfo=DENVER), 'America/Denver') == datetime.datetime(2026, 11, 23, 7, 0, tzinfo=DENVER)
+    assert logic.kept_off(dict(tv, kidsRules=False), sunday, 'America/Denver') is None
+
+
+async def test_device_list_leaves_out_a_tvs_cast_only_twin(hass: HomeAssistant, aioclient_mock):
+    """1.7.1 (TK, Nov 22: "Tv shows twice"): a Samsung's DLNA renderer ("[TV] Samsung…") can't turn on or change volume."""
+    entry, bridge = await tv_bridge(hass, aioclient_mock)
+    from homeassistant.helpers import entity_registry as er
+    er.async_get(hass).async_get_or_create('media_player', 'dlna_dmr', 'dlna-1', suggested_object_id='tv_samsung_6_series')
+    hass.states.async_set('media_player.tv_samsung_6_series', 'idle', {'friendly_name': '[TV] Samsung 6 Series'})
+    await bridge.share_catalog({'operationId': '7d2b8f3c-0000-4000-8000-0000000000aa', 'expiresAt': iso(datetime.timedelta(minutes=2))})
+    [catalog] = sent(aioclient_mock, '/v1/home-bridge/catalog')
+    ids = [e['entityId'] for e in catalog['entities']]
+    assert ROKU in ids and SAMSUNG in ids and 'media_player.tv_samsung_6_series' not in ids
+
+
+async def test_an_answer_in_pieces_is_read_whole():
+    # 1.7.3 (Nov 26: arrows and Spotify did nothing; "Unterminated string" at char 1312): Kinekt's answer can arrive in
+    # pieces; it is read to the end, and one past the limit is still refused.
+    from custom_components.kinekt import bridge as bridge_module
+
+    class Content:
+        def __init__(self, pieces):
+            self.pieces = list(pieces)
+
+        async def read(self, n):
+            return self.pieces.pop(0)[:n] if self.pieces else b''
+
+    class Response:
+        def __init__(self, pieces):
+            self.status, self.content = 200, Content(pieces)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class Session:
+        def __init__(self, pieces):
+            self.pieces = pieces
+
+        def request(self, *args, **kwargs):
+            return Response(self.pieces)
+
+    body = json.dumps({'etag': 'x', 'tvs': {'commands': [{'key': 'down'}] * 40}}).encode()
+    pieces = [body[:1312], body[1312:2000], body[2000:]]
+    assert await bridge_module.kinekt_request(Session(pieces), 'https://kinekt.test', 'synthetic', '/v1/home-bridge/wait') == json.loads(body)
+    big = [b'"' + b'a' * bridge_module.LIMIT, b'a"']
+    with pytest.raises(logic.BridgeError):
+        await bridge_module.kinekt_request(Session(big), 'https://kinekt.test', 'synthetic', '/v1/home-bridge/wait')
+
+
+def test_reconnects_only_shared_sensors_and_well_formed():
+    """#543: Kinekt asks to reconnect a stuck appliance; the add-on takes only a shared sensor, by a proper id."""
+    from custom_components.kinekt.logic import BridgeError as Refused, validate_reconnects
+    washer = 'binary_sensor.laundry_room_ge_washer_laundry_end_of_cycle'
+    asked = {'reconnects': [{'id': '3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e', 'entityId': washer}]}
+    assert validate_reconnects(asked, [washer]) == [{'id': '3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e', 'entityId': washer}]
+    assert validate_reconnects({'entityIds': [washer]}, [washer]) == []
+    for bad in ({'reconnects': [{'id': 'x', 'entityId': washer}]},
+                {'reconnects': [{'id': '3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e', 'entityId': 'lock.front_door'}]},
+                {'reconnects': [{'id': '3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e', 'entityId': 'sensor.not_shared'}]},
+                {'reconnects': 'all'}):
+        try:
+            validate_reconnects(bad, [washer, 'lock.front_door'])
+        except Refused:
+            continue
+        raise AssertionError(f'took {bad}')

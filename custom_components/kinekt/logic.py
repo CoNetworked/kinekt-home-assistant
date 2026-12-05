@@ -5,6 +5,7 @@ original states are restored at a deadline. tests/home-assistant-logic.py runs t
 against both copies so they cannot drift.
 """
 import datetime
+import html
 import re
 import uuid
 import zoneinfo
@@ -12,7 +13,10 @@ import zoneinfo
 ENTITY = re.compile(r'[a-z][a-z0-9_]*\.[a-z0-9_]+')
 COMMANDS = {'turn_on', 'turn_off'}
 CONTROLLABLE = {'light', 'switch'}
-CATALOG_DOMAINS = {'sensor', 'binary_sensor', 'light', 'fan', 'switch', 'weather', 'sun'}
+# 1.7: TVs and streaming boxes (media players): on or off, the app on now, and the apps they can open.
+CATALOG_DOMAINS = {'sensor', 'binary_sensor', 'light', 'fan', 'switch', 'lock', 'weather', 'sun', 'media_player'}
+# 1.4: locks, only when the family turns on "Let Kinekt lock and unlock" in this integration's options.
+LOCK_COMMANDS = {'lock', 'unlock'}
 
 
 class BridgeError(Exception):
@@ -229,6 +233,232 @@ def validate_lights(payload):
     return {'timezone': zone, 'commands': clean_commands, 'routines': clean_routines}
 
 
+def valid_lock_action(action):
+    """A lock or unlock of one lock: never anything else, whatever Kinekt sends."""
+    return (isinstance(action, dict) and valid_entity(action.get('entityId')) and action['entityId'].startswith('lock.')
+            and action.get('command') in LOCK_COMMANDS)
+
+
+# 1.5: how Kinekt puts a door code on a lock, by the lock's integration: (set, clear) services.
+CODE_SERVICES = {'kkhome': ('set_code', 'clear_code'), 'zwave_js': ('set_lock_usercode', 'clear_lock_usercode'),
+                 'zha': ('set_lock_user_code', 'clear_lock_user_code')}
+MAX_LOCK_TIMERS = 20
+MAX_CODES = 20
+DIGITS = re.compile(r'\d{4,10}')
+# 1.5: a code a lock refused is tried again after this long; one that won't come off, this many times before giving up.
+CODE_RETRY_MINUTES = 10
+CLEAR_TRIES = 6
+
+
+def _clean_at(at, error):
+    if not isinstance(at, dict):
+        raise error
+    if at.get('kind') == 'time' and isinstance(at.get('time'), str) and CLOCK.fullmatch(at['time']):
+        return {'kind': 'time', 'time': at['time']}
+    if at.get('kind') in ('sunset', 'sunrise') and type(at.get('offsetMinutes')) is int and -180 <= at['offsetMinutes'] <= 180:
+        return {'kind': at['kind'], 'offsetMinutes': at['offsetMinutes']}
+    raise error
+
+
+def _lock_ids(entities):
+    return (isinstance(entities, list) and 1 <= len(entities) <= 10 and len(set(entities)) == len(entities)
+            and all(valid_entity(e) and e.startswith('lock.') for e in entities))
+
+
+def validate_locks(payload):
+    """What Kinekt says to do with locks. None (a Kinekt before locks): nothing to do. 1.5: the timers (they only
+    lock) and the door codes to have on the locks; `codes` None (a Kinekt before codes) leaves codes alone."""
+    if payload is None:
+        return {'commands': [], 'timezone': None, 'timers': [], 'codes': None}
+    error = BridgeError('Kinekt returned invalid lock settings.')
+    if not isinstance(payload, dict):
+        raise error
+    commands = payload.get('commands')
+    if not isinstance(commands, list) or len(commands) > MAX_COMMANDS:
+        raise error
+    clean = []
+    for item in commands:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']) or not valid_lock_action(item) or not isinstance(item.get('expiresAt'), str):
+            raise error
+        try:
+            expires = _when(item['expiresAt'])
+        except ValueError as problem:
+            raise error from problem
+        clean.append({'id': item['id'], 'entityId': item['entityId'], 'command': item['command'], 'expiresAt': now_iso(expires.astimezone(datetime.timezone.utc))})
+    zone = payload.get('timezone')
+    if zone is not None:
+        try:
+            if not isinstance(zone, str) or len(zone) > 64:
+                raise ValueError(zone)
+            zoneinfo.ZoneInfo(zone)
+        except (ValueError, zoneinfo.ZoneInfoNotFoundError) as problem:
+            raise error from problem
+    timers = payload.get('timers', [])
+    if not isinstance(timers, list) or len(timers) > MAX_LOCK_TIMERS:
+        raise error
+    clean_timers = []
+    for item in timers:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']) or not _lock_ids(item.get('entityIds')):
+            raise error
+        if item.get('kind') == 'after' and type(item.get('minutes')) is int and 1 <= item['minutes'] <= 240:
+            clean_timers.append({'id': item['id'], 'kind': 'after', 'entityIds': list(item['entityIds']), 'minutes': item['minutes']})
+            continue
+        days = item.get('days')
+        if item.get('kind') not in ('at', 'open') or not isinstance(days, list) or not 1 <= len(days) <= 7 or len(set(days)) != len(days) or any(type(d) is not int or not 1 <= d <= 7 for d in days):
+            raise error
+        timer = {'id': item['id'], 'kind': item['kind'], 'entityIds': list(item['entityIds']), 'at': _clean_at(item.get('at'), error), 'days': sorted(days)}
+        if item['kind'] == 'open':
+            timer['until'] = _clean_at(item.get('until'), error)
+        clean_timers.append(timer)
+    codes = payload.get('codes')
+    clean_codes = None
+    if codes is not None:
+        if not isinstance(codes, list) or len(codes) > MAX_CODES:
+            raise error
+        clean_codes = []
+        for item in codes:
+            if (not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']) or not _lock_ids(item.get('entityIds'))
+                    or not isinstance(item.get('code'), str) or not DIGITS.fullmatch(item['code'])
+                    or not isinstance(item.get('name'), str) or not 1 <= len(item['name']) <= 40):
+                raise error
+            try:
+                starts, ends = _when(item.get('startsAt')), _when(item.get('endsAt'))
+            except (TypeError, ValueError) as problem:
+                raise error from problem
+            if ends <= starts:
+                raise error
+            clean_codes.append({'id': item['id'], 'name': item['name'], 'code': item['code'], 'entityIds': list(item['entityIds']),
+                                'startsAt': now_iso(starts.astimezone(datetime.timezone.utc)), 'endsAt': now_iso(ends.astimezone(datetime.timezone.utc))})
+    return {'commands': clean, 'timezone': zone, 'timers': clean_timers, 'codes': clean_codes}
+
+
+def due_lock_timers(timers, ran, now, zone, sun):
+    """'at' timers whose time has come today (as light schedules: within GRACE_MINUTES, once a day)."""
+    routines = [{'id': t['id'], 'entityIds': t['entityIds'], 'command': 'lock', 'at': t['at'], 'days': t['days']} for t in timers if t['kind'] == 'at']
+    return due_routines(routines, ran, now, zone, sun, set())
+
+
+def relock_due(timers, states, done, now, keep_open=frozenset()):
+    """'after' timers: a lock unlocked at least `minutes` ago and not locked again for that unlock yet. `states`:
+    entity → (state, when it changed); `done`: 'timer:entity' → the change already acted on. Each unlock is acted on
+    once, so a lock that won't lock (or is meant to stay open) isn't asked again and again. Locks in `keep_open` (an
+    unlock window is open, 1.6) are left alone."""
+    out, seen = [], set()
+    for timer in timers:
+        if timer['kind'] != 'after':
+            continue
+        for entity in timer['entityIds']:
+            current = states.get(entity)
+            if not current or current[0] != 'unlocked' or entity in seen or entity in keep_open:
+                continue
+            key, stamp = f"{timer['id']}:{entity}", current[1].isoformat()
+            if done.get(key) != stamp and now - current[1] >= datetime.timedelta(minutes=timer['minutes']):
+                out.append({'key': key, 'entityId': entity, 'changed': stamp})
+                seen.add(entity)
+    return out
+
+
+# 1.6: a window that couldn't lock a door at its end checks again this long after, this many times, then tells Kinekt.
+CLOSE_CHECK_SECONDS = 90
+CLOSE_TRIES = 2
+
+
+def window_span(timer, day, zone, sun):
+    """An unlock window starting on `day`: (start, end), the end on the next day when it comes at or before the start
+    (9 PM to 6 AM); None when Home Assistant doesn't know the sun's times."""
+    start = routine_time(timer, day, zone, sun)
+    end = routine_time({'at': timer['until']}, day, zone, sun)
+    if start is None or end is None:
+        return None
+    if end <= start:
+        end = routine_time({'at': timer['until']}, day + datetime.timedelta(days=1), zone, sun)
+        if end is None:
+            return None
+    return start, end
+
+
+def window_steps(timers, opened, ran, now, zone, sun, allowed):
+    """Unlock windows (1.6) to open or close now. `opened`: window ID → {'day', 'ends', 'entityIds', 'passage'} for
+    windows this add-on opened; `ran`: window ID → the day it last opened. A window opens within GRACE_MINUTES of its
+    start on one of its days (never late: a house that comes back online mid-window stays locked), once that day. It
+    closes at its end, or as soon as Kinekt drops it (removed or paused) or the family turns locks from Kinekt off:
+    whatever this add-on unlocked, it locks again. Returns [{'op': 'open'|'close', 'timerId', ...}]."""
+    steps, live = [], {t['id']: t for t in timers if t['kind'] == 'open'}
+    for timer_id, info in opened.items():
+        if not allowed or timer_id not in live or now >= _when(info['ends']):
+            steps.append({'op': 'close', 'timerId': timer_id, 'entityIds': list(info.get('entityIds') or []), 'passage': list(info.get('passage') or [])})
+    if not allowed or not zone:
+        return steps
+    today = now.astimezone(zoneinfo.ZoneInfo(zone)).date()
+    for timer in live.values():
+        if timer['id'] in opened:
+            continue
+        for day in (today, today - datetime.timedelta(days=1)):
+            if day.isoweekday() not in timer['days'] or ran.get(timer['id']) == day.isoformat():
+                continue
+            span = window_span(timer, day, zone, sun)
+            if span and span[0] <= now < min(span[0] + datetime.timedelta(minutes=GRACE_MINUTES), span[1]):
+                steps.append({'op': 'open', 'timerId': timer['id'], 'day': day.isoformat(), 'ends': now_iso(span[1].astimezone(datetime.timezone.utc)),
+                              'entityIds': list(timer['entityIds'])})
+                break
+    return steps
+
+
+def parse_slots(text):
+    """The code slots a family gives Kinekt on Z-Wave and Zigbee locks: '20-25' or '20, 21, 30'; '' is none."""
+    slots = set()
+    for part in (text or '').replace(' ', '').split(','):
+        if not part:
+            continue
+        low, _, high = part.partition('-')
+        if not low.isdigit() or (high and not high.isdigit()):
+            raise ValueError(part)
+        low_n, high_n = int(low), int(high or low)
+        if not 1 <= low_n <= high_n <= 250 or high_n - low_n > 50:
+            raise ValueError(part)
+        slots.update(range(low_n, high_n + 1))
+    if len(slots) > 50:
+        raise ValueError(text)
+    return sorted(slots)
+
+
+def code_steps(desired, have, retry, now):
+    """What to do about door codes now. `desired`: Kinekt's codes (None: a Kinekt before codes, change nothing).
+    `have`: codes this add-on put on locks, {codeId: {entity: {'driver', 'slot', 'tries'?}}}. `retry`: 'code:entity' →
+    when a refused code may be tried again. A KK Home lock keeps the code's window itself, so its code goes on at
+    once; on other locks a code goes on at its start. Every code comes off at its end, or when Kinekt drops it.
+    Returns [{'op': 'set'|'clear'|'state', 'codeId', 'entityId', ...}]; 'set' needs the lock's driver (`drivers`
+    are checked by the caller)."""
+    steps = []
+    if desired is None:
+        return steps
+    want = {}
+    for code in desired:
+        starts, ends = _when(code['startsAt']), _when(code['endsAt'])
+        if now >= ends:
+            continue
+        for entity in code['entityIds']:
+            want[(code['id'], entity)] = (code, starts)
+    for code_id, locks in have.items():
+        for entity, info in locks.items():
+            wanted = want.get((code_id, entity))
+            early = wanted is not None and info.get('driver') != 'kkhome' and now < wanted[1]
+            if wanted is None or early:
+                waiting = info.get('next')
+                if waiting and _when(waiting) > now:
+                    continue
+                steps.append({'op': 'clear', 'codeId': code_id, 'entityId': entity, 'driver': info.get('driver'), 'slot': info.get('slot')})
+    for (code_id, entity), (code, starts) in want.items():
+        if entity in have.get(code_id, {}):
+            steps.append({'op': 'state', 'codeId': code_id, 'entityId': entity, 'state': 'on' if now >= starts else 'scheduled'})
+            continue
+        later = retry.get(f'{code_id}:{entity}')
+        if later and _when(later) > now:
+            continue
+        steps.append({'op': 'set', 'codeId': code_id, 'entityId': entity, 'code': code, 'starts': starts})
+    return steps
+
+
 def due_commands(commands, done, now):
     """On/off-now requests not done yet and not expired (an old tap never flips a light much later)."""
     return [c for c in commands if c['id'] not in done and _when(c['expiresAt']) > now]
@@ -270,4 +500,270 @@ def held_devices(ledger):
     for item in (ledger.get('applied') or {}).values():
         if not item.get('restored'):
             out.update(prior.get('entityId') for prior in item.get('prior') or [] if isinstance(prior, dict))
+    return out
+
+
+# 1.7 (#436): TVs. A TV is a streaming box (a Roku: on, apps, keys, search) and the TV itself (volume, off), both
+# shared media players. Presses run once and only within 20 seconds; bedtimes run from the ledger, connection or not.
+TV_ACTIONS = {'on', 'off', 'volume_up', 'volume_down', 'mute', 'play_pause', 'key', 'app', 'watch', 'text'}
+# 1.9.0 (#504): ⌫ and Enter, with typing.
+TV_KEYS = {'up', 'down', 'left', 'right', 'select', 'back', 'home', 'play', 'reverse', 'forward', 'info', 'replay', 'backspace', 'enter'}
+# The remote's keys by the TV's integration (Roku's names are Kinekt's). Others: no keys from Kinekt.
+REMOTE_KEYS = {
+    'roku': {k: k for k in TV_KEYS},
+    'samsungtv': {'up': 'KEY_UP', 'down': 'KEY_DOWN', 'left': 'KEY_LEFT', 'right': 'KEY_RIGHT', 'select': 'KEY_ENTER', 'back': 'KEY_RETURN',
+                  'home': 'KEY_HOME', 'play': 'KEY_PLAY', 'reverse': 'KEY_REWIND', 'forward': 'KEY_FF', 'info': 'KEY_INFO'},
+    # 1.8.0 (#503): Android TV and Google TV, through Home Assistant's Android TV Remote (Android's key names).
+    'androidtv_remote': {'up': 'DPAD_UP', 'down': 'DPAD_DOWN', 'left': 'DPAD_LEFT', 'right': 'DPAD_RIGHT', 'select': 'DPAD_CENTER',
+                         'back': 'BACK', 'home': 'HOME', 'play': 'MEDIA_PLAY_PAUSE', 'reverse': 'MEDIA_REWIND',
+                         'forward': 'MEDIA_FAST_FORWARD', 'info': 'INFO', 'replay': 'MEDIA_PREVIOUS', 'backspace': 'DEL', 'enter': 'ENTER'},
+}
+# 1.8.0 (#503; TK's Philips, Dec 4): an Android TV opens an app, and a show, by a web address the app owns. (Opening by
+# package asks for market://launch, which only newer Play Stores handle: on the Philips nothing opened.) It doesn't tell
+# Home Assistant which apps it has, so Kinekt offers the common ones by name (one it doesn't have just doesn't open).
+# Each: (its package, to name the app on now; the address that opens it, checked on the Philips where installed).
+ANDROID_TV = {'androidtv_remote'}
+ANDROID_APPS = {
+    'Netflix': ('com.netflix.ninja', 'https://www.netflix.com/browse'),
+    'YouTube': ('com.google.android.youtube.tv', 'https://www.youtube.com/'),
+    'Prime Video': ('com.amazon.amazonvideo.livingroom', 'https://app.primevideo.com/'),
+    'HBO Max': ('com.wbd.stream', 'https://play.hbomax.com/'),
+    'Peacock': ('com.peacocktv.peacockandroid', 'https://www.peacocktv.com/deeplink'),
+    'Paramount+': ('com.cbs.ott', 'https://www.paramountplus.com/'),
+    'Disney+': ('com.disney.disneyplus', 'https://www.disneyplus.com/'),
+    'Hulu': ('com.hulu.livingroomplus', 'https://www.hulu.com/'),
+    'Apple TV': ('com.apple.atve.androidtv.appletv', 'https://tv.apple.com/'),
+    'YouTube TV': ('com.google.android.youtube.tvunplugged', 'https://tv.youtube.com/'),
+    'Spotify': ('com.spotify.tv.android', 'https://open.spotify.com/'),
+    'Plex': ('com.plexapp.android', 'https://app.plex.tv/'),
+}
+ANDROID_APP_NAMES = {package: name for name, (package, _link) in ANDROID_APPS.items()}
+# What ▶ Watch may hand an Android TV as the show's link: https, only to these apps' own sites (the same as Kinekt's
+# database allows), printable and short. The TV opens it in the app that owns the address.
+TV_LINK = re.compile(r'https://(?:www\.netflix\.com|watch\.amazon\.com|tv\.apple\.com|www\.paramountplus\.com|play\.hbomax\.com|www\.peacocktv\.com)/[!-~]{1,560}')
+MAX_TVS = 6
+MAX_BEDTIMES = 36
+# A TV kept off (kids' rules) that someone turns on goes off again; at most once a minute, so nothing fights a TV.
+KEEP_OFF_SECONDS = 60
+OFF_STATES = {'off', 'standby'}
+# 1.7.1: media players that only play what's cast to them (a Samsung's DLNA twin): not offered as TVs.
+CAST_ONLY = {'dlna_dmr', 'dlna_dms'}
+
+
+def _media(entity):
+    return valid_entity(entity) and entity.startswith('media_player.')
+
+
+def validate_tvs(payload):
+    """What Kinekt says about TVs: presses waiting, and the TVs with their bedtimes. None (a Kinekt before TVs): nothing."""
+    if payload is None:
+        return {'timezone': None, 'commands': [], 'tvs': None}
+    error = BridgeError('Kinekt returned invalid TV settings.')
+    if not isinstance(payload, dict):
+        raise error
+    zone = payload.get('timezone')
+    try:
+        if not isinstance(zone, str) or len(zone) > 64:
+            raise ValueError(zone)
+        zoneinfo.ZoneInfo(zone)
+    except (ValueError, zoneinfo.ZoneInfoNotFoundError) as problem:
+        raise error from problem
+    commands, tvs = payload.get('commands'), payload.get('tvs')
+    if not isinstance(commands, list) or len(commands) > MAX_COMMANDS or not isinstance(tvs, list) or len(tvs) > MAX_TVS:
+        raise error
+    clean_tvs, ids, bedtime_count = [], set(), 0
+    for tv in tvs:
+        if not isinstance(tv, dict) or not isinstance(tv.get('id'), str) or not UUID.fullmatch(tv['id']) or tv['id'] in ids:
+            raise error
+        box, screen, rules, bedtimes = tv.get('box'), tv.get('screen'), tv.get('kidsRules'), tv.get('bedtimes')
+        if (box is not None and not _media(box)) or (screen is not None and not _media(screen)) or (box is None and screen is None) or box == screen:
+            raise error
+        if type(rules) is not bool or not isinstance(bedtimes, list):
+            raise error
+        clean_bedtimes = []
+        for b in bedtimes:
+            if not isinstance(b, dict) or not isinstance(b.get('id'), str) or not UUID.fullmatch(b['id']):
+                raise error
+            off, until, days, paused = b.get('off'), b.get('until'), b.get('days'), b.get('pausedOn')
+            if not isinstance(off, str) or not CLOCK.fullmatch(off) or not isinstance(until, str) or not CLOCK.fullmatch(until) or off == until:
+                raise error
+            if not isinstance(days, list) or not 1 <= len(days) <= 7 or len(set(days)) != len(days) or any(type(d) is not int or not 1 <= d <= 7 for d in days):
+                raise error
+            if paused is not None:
+                try:
+                    datetime.date.fromisoformat(paused)
+                except (TypeError, ValueError) as problem:
+                    raise error from problem
+            clean_bedtimes.append({'id': b['id'], 'off': off, 'until': until, 'days': sorted(days), 'pausedOn': paused})
+        bedtime_count += len(clean_bedtimes)
+        ids.add(tv['id'])
+        clean_tvs.append({'id': tv['id'], 'box': box, 'screen': screen, 'kidsRules': rules, 'bedtimes': clean_bedtimes})
+    if bedtime_count > MAX_BEDTIMES:
+        raise error
+    clean_commands = []
+    for item in commands:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']) or item.get('tvId') not in ids:
+            raise error
+        action = item.get('action')
+        if action not in TV_ACTIONS or not isinstance(item.get('expiresAt'), str):
+            raise error
+        clean = {'id': item['id'], 'tvId': item['tvId'], 'action': action}
+        if action == 'key':
+            if item.get('key') not in TV_KEYS:
+                raise error
+            clean['key'] = item['key']
+        for field in ('app', 'search'):
+            value = item.get(field)
+            if value is not None:
+                if not isinstance(value, str) or not 1 <= len(value) <= 80 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+                    raise error
+                clean[field] = value
+        if (action == 'app' and 'app' not in clean) or (action == 'watch' and 'search' not in clean):
+            raise error
+        # 1.9.0 (#504): what to type, as typed (it may be a password: never logged).
+        text = item.get('text')
+        if (action == 'text') != (text is not None):
+            raise error
+        if text is not None:
+            if not isinstance(text, str) or not 1 <= len(text) <= 80 or any(ord(c) < 32 or ord(c) == 127 for c in text):
+                raise error
+            clean['text'] = text
+        # 1.7.5 (#496): ▶ Watch's show id in its app, when Kinekt knows it: Netflix's (digits); 1.7.6 (#501) also
+        # Amazon's for Prime Video (B0…) and the show's tv.apple.com address for the Apple TV app; 1.7.7 (#502) any
+        # plain id (CONTENT_ID).
+        content = item.get('contentId')
+        if content is not None:
+            if action != 'watch' or 'app' not in clean or not isinstance(content, str) or not CONTENT_ID.fullmatch(content):
+                raise error
+            clean['contentId'] = content
+        # 1.8.0 (#503): ▶ Watch's show link for an Android TV.
+        link = item.get('link')
+        if link is not None:
+            if action != 'watch' or not isinstance(link, str) or not TV_LINK.fullmatch(link):
+                raise error
+            clean['link'] = link
+        try:
+            clean['expiresAt'] = now_iso(_when(item['expiresAt']).astimezone(datetime.timezone.utc))
+        except ValueError as problem:
+            raise error from problem
+        clean_commands.append(clean)
+    return {'timezone': zone, 'commands': clean_commands, 'tvs': clean_tvs}
+
+
+# What ▶ Watch may hand a Roku app as the show's id (#496, #501): nothing else goes in the deep link. 1.7.7 (#502): any
+# plain id (letters, digits, _ - . : /, no ".."; Paramount+'s and Peacock's episode ids, and the next app's), so a new
+# app needs only Kinekt, not a new add-on. It only ever goes to the Roku's own deep link, as one query value.
+CONTENT_ID = re.compile(r'(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9_.:/-]{4,199}')
+
+
+def project_media(entity, state, attributes, platform):
+    """What a shared TV or streaming box is doing, for Kinekt's TV card and Remote Mode: the app on now and the apps it
+    can open (names only), and whether it can search (a Roku). Nothing else about it leaves Home Assistant."""
+    attributes = attributes if isinstance(attributes, dict) else {}
+    android = platform in ANDROID_TV
+    app = attributes.get('app_name') or attributes.get('source')
+    if android:
+        # Android names the app by its package: the name Kinekt knows, or none (a package says nothing to a family).
+        app = ANDROID_APP_NAMES.get(attributes.get('app_id'), app if isinstance(app, str) and '.' not in app else None)
+    if not isinstance(app, str) or not 1 <= len(app) <= 80 or state in OFF_STATES:
+        app = None
+    apps = list(ANDROID_APPS) if android else [a for a in (attributes.get('source_list') or []) if isinstance(a, str) and 1 <= len(a) <= 80][:60]
+    out = {'entityId': entity, 'app': app, 'apps': apps, 'search': platform == 'roku'}
+    if android:
+        out['links'] = True
+    return out
+
+
+def roku_host(value):
+    """A Roku's address from its Home Assistant integration (an IP or a name), or None: nothing else goes in a URL."""
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.\-]{0,252}', value):
+        return None
+    return value
+
+
+def roku_channel(apps_xml, app):
+    """The Roku channel id for an app by its name (Netflix: 12), from the Roku's /query/apps, or None."""
+    if not isinstance(apps_xml, str) or not isinstance(app, str):
+        return None
+    found = {}
+    for channel, name in re.findall(r'<app\s+id="(\d{1,12})"[^>]*>([^<]{1,120})</app>', apps_xml):
+        name = html.unescape(name).strip()
+        found.setdefault(name, channel)
+        found.setdefault(name.casefold(), channel)
+    return found.get(app.strip()) or found.get(app.strip().casefold())
+
+
+def tv_is_on(state):
+    """On (playing, idle, paused…), off (off, standby), or None (unavailable, unknown, missing)."""
+    if not isinstance(state, str) or state in ('unavailable', 'unknown'):
+        return None
+    return state not in OFF_STATES
+
+
+def _clock(day, hhmm, zone):
+    hour, minute = (int(part) for part in hhmm.split(':'))
+    return datetime.datetime(day.year, day.month, day.day, hour, minute, tzinfo=zoneinfo.ZoneInfo(zone))
+
+
+def bedtime_night(bedtime, day, zone):
+    """One bedtime night on `day` (the off time's date): (night, off at, kept off until), or None on another day.
+    The same rule as Kinekt's (packages/domain/src/home-tvs.ts)."""
+    if day.isoweekday() not in bedtime['days']:
+        return None
+    off = _clock(day, bedtime['off'], zone)
+    until = _clock(day, bedtime['until'], zone)
+    if until <= off:
+        until = _clock(day + datetime.timedelta(days=1), bedtime['until'], zone)
+    return day.isoformat(), off, until
+
+
+def due_bedtimes(tvs, ran, now, zone):
+    """Bedtimes whose time came within GRACE_MINUTES and haven't run that night, paused nights left out (a paused
+    night counts as run). `ran`: bedtime ID → the night it last ran. Returns [{'tvId', 'bedtimeId', 'night', 'run'}]."""
+    if not zone:
+        return []
+    today = now.astimezone(zoneinfo.ZoneInfo(zone)).date()
+    out = []
+    for tv in tvs:
+        for bedtime in tv['bedtimes']:
+            for day in (today, today - datetime.timedelta(days=1)):
+                found = bedtime_night(bedtime, day, zone)
+                if not found or ran.get(bedtime['id']) == found[0]:
+                    continue
+                night, off, _until = found
+                if off <= now < off + datetime.timedelta(minutes=GRACE_MINUTES):
+                    out.append({'tvId': tv['id'], 'bedtimeId': bedtime['id'], 'night': night, 'run': bedtime.get('pausedOn') != night})
+    return out
+
+
+def kept_off(tv, now, zone):
+    """With the TV's kids' rules on: the end of the kept-off hours it's in now (a night not paused), or None."""
+    if not zone or not tv.get('kidsRules'):
+        return None
+    today = now.astimezone(zoneinfo.ZoneInfo(zone)).date()
+    best = None
+    for bedtime in tv['bedtimes']:
+        for day in (today, today - datetime.timedelta(days=1)):
+            found = bedtime_night(bedtime, day, zone)
+            if found and found[1] <= now < found[2] and bedtime.get('pausedOn') != found[0] and (best is None or found[2] > best):
+                best = found[2]
+    return best
+
+
+def validate_reconnects(config, selected):
+    """#543: the stuck appliances Kinekt asks to reconnect: [{'id', 'entityId'}], at most 5, each a shared sensor."""
+    items = config.get('reconnects') if isinstance(config, dict) else None
+    if items is None:
+        return []
+    error = BridgeError('Kinekt returned invalid reconnects.')
+    if not isinstance(items, list) or len(items) > 5:
+        raise error
+    out = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']):
+            raise error
+        entity = item.get('entityId')
+        if not valid_entity(entity) or entity.split('.', 1)[0] not in ('sensor', 'binary_sensor') or entity not in selected:
+            raise error
+        out.append({'id': item['id'], 'entityId': entity})
     return out

@@ -4,13 +4,21 @@
       "user": {
         "title": "Connect to Kinekt",
         "description": "In the Kinekt app, open Family → Home Assistant, choose what your family will see, and pair. Paste the pairing code it shows here. Home Assistant reaches out to Kinekt; nothing connects into your home.",
-        "data": {"credential": "Pairing code", "api_url": "Kinekt server"},
-        "data_description": {"credential": "Shown once in Kinekt after pairing. If it's lost, disconnect in Kinekt and pair again.", "api_url": "Leave as it is unless Kinekt told you otherwise."}
+        "data": {
+          "credential": "Pairing code",
+          "api_url": "Kinekt server"
+        },
+        "data_description": {
+          "credential": "Shown once in Kinekt after pairing. If it's lost, disconnect in Kinekt and pair again.",
+          "api_url": "Leave as it is unless Kinekt told you otherwise."
+        }
       },
       "reauth_confirm": {
         "title": "Pair Kinekt again",
         "description": "This connection was disconnected in Kinekt. Any scheduled lights have been put back. Pair again in Kinekt (Family → Home Assistant) and paste the new code.",
-        "data": {"credential": "Pairing code"}
+        "data": {
+          "credential": "Pairing code"
+        }
       }
     },
     "error": {
@@ -22,6 +30,25 @@
     "abort": {
       "already_configured": "This pairing is already set up.",
       "reauth_successful": "Kinekt is connected again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Kinekt options",
+        "description": "Kinekt shows your family whether the locks you share are locked. With this on, grown-ups in the family can lock them from Kinekt and set lock timers (they only ever lock), and the family's owners can unlock them and make door codes for a time window. Off, Kinekt can't move a lock or add a code, whatever it asks, and takes its codes off.",
+        "data": {
+          "allow_locks": "Let Kinekt lock and unlock",
+          "code_slots": "Code slots for Z-Wave and Zigbee locks"
+        },
+        "data_description": {
+          "allow_locks": "Only locks the family shares in Kinekt. You can turn this off here at any time.",
+          "code_slots": "Door codes on KK Home locks need nothing here. For Z-Wave and Zigbee locks, the code slots Kinekt may use, like 20-25, so it never touches your own codes. Empty: no door codes on those locks."
+        }
+      }
+    },
+    "error": {
+      "bad_slots": "Use slot numbers from 1 to 250, like 20-25 or 20, 21, 30 (at most 50)."
     }
   }
 }

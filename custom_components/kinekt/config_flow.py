@@ -4,12 +4,13 @@ import re
 import urllib.parse
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigFlow
+from homeassistant.config_entries import ConfigFlow, OptionsFlow
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from . import logic
 from .bridge import KinektAuthError, KinektHTTPError, KinektUnreachable, kinekt_request
-from .const import CONF_API_URL, CONF_CREDENTIAL, DEFAULT_API_URL, DOMAIN
+from .const import CONF_ALLOW_LOCKS, CONF_API_URL, CONF_CODE_SLOTS, CONF_CREDENTIAL, DEFAULT_API_URL, DOMAIN
 
 CODE = re.compile('[a-f0-9]{64}')
 
@@ -24,6 +25,11 @@ def server_origin(value):
 
 class KinektConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return KinektOptionsFlow()
 
     async def check(self, api_url, credential):
         """The error key for this code, or None when Kinekt accepts it."""
@@ -75,3 +81,26 @@ class KinektConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 errors['base'] = error
         return self.async_show_form(step_id='reauth_confirm', data_schema=self.schema({}, with_server=False), errors=errors)
+
+
+class KinektOptionsFlow(OptionsFlow):
+    """1.4: whether Kinekt may lock and unlock the locks the family shares. Off until the family turns it on here, so
+    Kinekt's servers alone can never open a door. 1.5: with it on, lock timers and door codes too; on Z-Wave and
+    Zigbee locks, codes go only in the slots given here, so Kinekt never overwrites the family's own codes."""
+
+    async def async_step_init(self, user_input=None):
+        errors = {}
+        if user_input is not None:
+            slots = (user_input.get(CONF_CODE_SLOTS) or '').strip()
+            try:
+                logic.parse_slots(slots)
+            except ValueError:
+                errors[CONF_CODE_SLOTS] = 'bad_slots'
+            else:
+                return self.async_create_entry(data={CONF_ALLOW_LOCKS: bool(user_input[CONF_ALLOW_LOCKS]), CONF_CODE_SLOTS: slots})
+        options = self.config_entry.options
+        current = bool(options.get(CONF_ALLOW_LOCKS, False))
+        slots = (user_input or {}).get(CONF_CODE_SLOTS, options.get(CONF_CODE_SLOTS, ''))
+        return self.async_show_form(step_id='init', errors=errors, data_schema=vol.Schema({
+            vol.Required(CONF_ALLOW_LOCKS, default=current): bool,
+            vol.Optional(CONF_CODE_SLOTS, description={'suggested_value': slots}): str}))

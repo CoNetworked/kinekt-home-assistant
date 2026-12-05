@@ -13,11 +13,14 @@ import datetime
 import hashlib
 import json
 import logging
+import urllib.parse
 import uuid
 
 import aiohttp
-from homeassistant.core import HomeAssistant
+import voluptuous as vol
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.storage import Store
@@ -59,7 +62,14 @@ async def kinekt_request(session, api_url, credential, path, payload=None, secon
                 return None
             if response.status >= 300:
                 raise KinektHTTPError(response.status)
-            data = await response.content.read(LIMIT + 1)
+            # 1.7.3 (Nov 26): read to the end. One read returns what has arrived so far, so an answer that came in
+            # pieces was cut short ("invalid JSON"), and presses waited until they ran out of time.
+            data, content = b'', response.content
+            while len(data) <= LIMIT:
+                chunk = await content.read(LIMIT + 1 - len(data))
+                if not chunk:
+                    break
+                data += chunk
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
         raise KinektUnreachable() from error
     if len(data) > LIMIT:
@@ -93,6 +103,18 @@ class KinektBridge:
         self.recovering = False
         # 1.3: lights from Kinekt (on/off now, and schedules kept in the ledger so they run with no connection).
         self.lights = {'timezone': None, 'commands': [], 'routines': []}
+        # 1.4: locks from Kinekt, only when the family turned on "Let Kinekt lock and unlock" (the options).
+        self.allow_locks = False
+        # 1.5: the code slots the family gives Kinekt on Z-Wave and Zigbee locks (the options); none, no codes there.
+        self.code_slots = []
+        # 1.7: TVs from Kinekt (presses now; the TVs and bedtimes are kept in the ledger, so bedtimes run offline).
+        self.tvs = {'timezone': None, 'commands': [], 'tvs': None}
+        # 1.7.2: presses wait their turn here and run beside everything else, so a TV taking its time to wake never holds
+        # up the next answer from Kinekt, a light or a lock.
+        self.tv_queue = []
+        self.tv_queued = set()
+        self.tv_task = None
+        self.last_listen_problem = None
 
     async def async_load(self):
         stored = await self.store.async_load()
@@ -140,8 +162,11 @@ class KinektBridge:
             self.pending()
             self.pending = None
 
+    @callback
     def changed(self, _event):
-        """A shared device changed: report it in two seconds, with whatever else changed meanwhile."""
+        """A shared device changed: report it in two seconds, with whatever else changed meanwhile. A callback, so it
+        runs on Home Assistant's event loop: newer Home Assistant runs a plain function on a worker thread, where
+        scheduling the report isn't safe (1.4; caught by the tests on 2026.10)."""
         if self.pending is None and not self.revoked:
             self.pending = async_call_later(self.hass, DEBOUNCE_SECONDS, self.send_changes)
 
@@ -154,8 +179,13 @@ class KinektBridge:
         report = {'operationId': str(uuid.uuid4()), 'observedAt': logic.now_iso(), 'status': status, 'states': states}
         if not self.legacy:
             report['heartbeatSeconds'] = HEARTBEAT_SECONDS
-            # 1.3: Kinekt can show the Lights card's switches and schedules.
-            report['features'] = ['lights']
+            # 1.3: Kinekt can show the Lights card's switches and schedules. 1.4: and lock buttons, once allowed here.
+            # 1.5: lock timers, and which shared locks can take a door code. 1.6: unlock windows.
+            # 1.7: TVs (Remote Mode, ▶ Watch, bedtimes), and what each shared TV or streaming box is doing.
+            # 1.10: reconnecting a washer or dryer whose readings have stopped (#543).
+            report['features'] = (['lights', 'locks', 'lock-timers', 'unlock-windows'] if self.allow_locks else ['lights']) + ['tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect']
+            report['codeLocks'] = [e for e in selected if self.code_driver(e)]
+            report['media'] = self.media(selected)
         await self.send('/v1/home-bridge/report', report)
         return status
 
@@ -180,6 +210,9 @@ class KinektBridge:
         entities, seen = [], set()
         for current in self.hass.states.async_all():
             entry = logic.catalog_entry(current.entity_id, dict(current.attributes))
+            # 1.7.1: a cast-only twin of a TV (DLNA, "[TV] Samsung…") can't turn on, change volume or open apps.
+            if entry and current.entity_id.startswith('media_player.') and self.platform_of(current.entity_id) in logic.CAST_ONLY:
+                continue
             if entry and entry['entityId'] not in seen:
                 seen.add(entry['entityId'])
                 entities.append(entry)
@@ -192,6 +225,31 @@ class KinektBridge:
         if current is None or current.state not in ('on', 'off'):
             raise BridgeError('Home effect skipped because the device state is not on or off.')
         return current.state
+
+    async def reconnect(self, items):
+        """#543 (TK, Dec 5: "Anyway to figure out when it's broken and reload it automagically?"): an appliance whose
+        readings haven't changed in three days gets its integration reloaded here, once for each request, and Kinekt
+        is told. One that can't be reloaded counts too: Kinekt then tells the family where to look."""
+        done = list(self.ledger.get('reconnectsDone') or [])
+        fresh = [item for item in items if item['id'] not in done]
+        # Still asked after it was done: Kinekt didn't hear, so say it again (no second reload).
+        again = [item['id'] for item in items if item['id'] in done]
+        if not fresh and not again:
+            return
+        for item in fresh:
+            try:
+                await self.hass.services.async_call('homeassistant', 'reload_config_entry', {'entity_id': item['entityId']}, blocking=True)
+                _LOGGER.info('Kinekt reconnected %s: its readings had stopped changing.', item['entityId'])
+            except Exception:  # noqa: BLE001 - any integration's own error; Kinekt tells the family either way
+                _LOGGER.info('Kinekt could not reconnect %s.', item['entityId'])
+            done.append(item['id'])
+        if fresh:
+            self.ledger['reconnectsDone'] = done[-50:]
+            await self.save()
+        try:
+            await self.send('/v1/home-bridge/reconnected', {'ids': [item['id'] for item in fresh] + again})
+        except KinektHTTPError:
+            _LOGGER.info('Kinekt: the reconnect could not be reported; it says so again next time.')
 
     async def call_service(self, action):
         if not logic.valid_action(action):
@@ -297,6 +355,291 @@ class KinektBridge:
             self.ledger['lightReports'].remove(report)
             await self.save()
 
+    async def run_lock_commands(self, commands):
+        """Lock or unlock now. Each request runs once, and only if the family allows it here; how it went goes back to
+        Kinekt (and retries if that fails)."""
+        done = list(self.ledger.get('lockCommandsDone') or [])
+        for command in logic.due_commands(commands, set(done), datetime.datetime.now(datetime.timezone.utc)):
+            status = 'failed'
+            if not self.allow_locks:
+                _LOGGER.warning('Home locks: Kinekt asked to %s a lock, but "Let Kinekt lock and unlock" is off.', command['command'])
+            elif not logic.valid_lock_action(command):
+                _LOGGER.warning('Home locks: refused a request that is not a lock or unlock.')
+            else:
+                try:
+                    await self.hass.services.async_call('lock', command['command'], {'entity_id': command['entityId']}, blocking=True)
+                    status = 'done'
+                except HomeAssistantError:
+                    _LOGGER.warning('Home locks: a lock did not %s.', command['command'])
+            done = (done + [command['id']])[-100:]
+            self.ledger['lockCommandsDone'] = done
+            self.ledger.setdefault('lockReports', []).append({'commandId': command['id'], 'status': status})
+            await self.save()
+        for report in list(self.ledger.get('lockReports') or []):
+            try:
+                await self.request('/v1/home-bridge/locks/report', report)
+            except (KinektAuthError, KinektHTTPError, KinektUnreachable, BridgeError):
+                break
+            self.ledger['lockReports'].remove(report)
+            await self.save()
+
+    async def take_locks(self, locks):
+        """Kinekt's locks: lock or unlock now (1.4); keep the timers and the door codes (1.5) in the ledger, so they run
+        with no connection, then run what's due."""
+        if locks['timezone']:
+            self.ledger['lockTimers'] = {'timezone': locks['timezone'], 'timers': locks['timers']}
+        if locks['codes'] is not None:
+            self.ledger['lockCodes'] = locks['codes']
+        await self.save()
+        await self.run_lock_commands(locks['commands'])
+        await self.run_windows()
+        await self.run_lock_timers()
+        await self.run_codes()
+        await self.flush_code_reports()
+        await self.flush_window_reports()
+
+    async def lock_now(self, entity, why):
+        try:
+            await self.hass.services.async_call('lock', 'lock', {'entity_id': entity}, blocking=True)
+        except (HomeAssistantError, vol.Invalid):
+            _LOGGER.warning('Home locks: %s did not lock a lock.', why)
+
+    async def run_lock_timers(self, now=None):
+        """Lock timers (1.5): at their time on their days, or some minutes after a lock is unlocked. They only lock,
+        and only while the family allows Kinekt to lock here."""
+        kept = self.ledger.get('lockTimers') or {}
+        timers = [t for t in kept.get('timers') or [] if t['kind'] != 'open']
+        if not timers or not self.allow_locks:
+            return
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        states = {}
+        for timer in timers:
+            for entity in timer['entityIds']:
+                current = self.hass.states.get(entity)
+                if current is not None:
+                    states[entity] = (current.state, current.last_changed)
+        ran = dict(self.ledger.get('lockTimerRuns') or {})
+        relocked = dict(self.ledger.get('relocked') or {})
+        due = logic.due_lock_timers(timers, ran, now, kept.get('timezone'), self.sun)
+        keep_open = {e for info in (self.ledger.get('windowsOpen') or {}).values() for e in info.get('entityIds') or []}
+        again = logic.relock_due(timers, states, relocked, now, keep_open)
+        for item in due:
+            for action in item['actions']:
+                if states.get(action['entityId'], ('',))[0] != 'locked':
+                    await self.lock_now(action['entityId'], 'A lock timer')
+            ran[item['routineId']] = item['day']
+        for item in again:
+            await self.lock_now(item['entityId'], 'Lock again after unlocking')
+            relocked[item['key']] = item['changed']
+        if due or again:
+            ids = {timer['id'] for timer in timers}
+            self.ledger['lockTimerRuns'] = {key: day for key, day in ran.items() if key in ids}
+            self.ledger['relocked'] = {key: when for key, when in relocked.items() if key.split(':')[0] in ids}
+            await self.save()
+            _LOGGER.info('Home locks: %s timer(s) ran.', len(due) + len(again))
+
+    def passage_capable(self, entity):
+        """1.6: a KK Home lock (kkhome 0.3 or newer) stays unlocked through Passage Mode; others are unlocked once."""
+        entry = er.async_get(self.hass).async_get(entity)
+        return bool(entry and entry.platform == 'kkhome' and self.hass.services.has_service('kkhome', 'set_passage_mode'))
+
+    def window_told(self, timer_id, event, entities, now):
+        self.ledger.setdefault('windowReports', []).append({'operationId': str(uuid.uuid4()), 'timerId': timer_id, 'event': event,
+                                                            'entityIds': entities, 'at': logic.now_iso(now)})
+        self.ledger['windowReports'] = self.ledger['windowReports'][-20:]
+
+    async def run_windows(self, now=None):
+        """Unlock windows (1.6): unlock at the start (Passage Mode on a KK Home lock, which locks itself seconds after an
+        unlock otherwise), lock at the end. Whatever a window unlocked is locked again when it ends, when Kinekt drops it
+        (removed or paused), or when the family turns locks from Kinekt off here. A door that doesn't lock is tried
+        again, then Kinekt tells the family's owners."""
+        kept = self.ledger.get('lockTimers') or {}
+        opened = self.ledger.setdefault('windowsOpen', {})
+        closing = self.ledger.setdefault('windowsClosing', {})
+        timers = kept.get('timers') or []
+        if not opened and not closing and not any(t['kind'] == 'open' for t in timers):
+            return
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        ran = self.ledger.setdefault('windowRuns', {})
+        changed = False
+        for step in logic.window_steps(timers, opened, ran, now, kept.get('timezone'), self.sun, self.allow_locks):
+            changed = True
+            if step['op'] == 'open':
+                done, passage = [], []
+                for entity in step['entityIds']:
+                    try:
+                        if self.passage_capable(entity):
+                            await self.hass.services.async_call('kkhome', 'set_passage_mode', {'entity_id': entity, 'on': True}, blocking=True)
+                            passage.append(entity)
+                        else:
+                            await self.hass.services.async_call('lock', 'unlock', {'entity_id': entity}, blocking=True)
+                        done.append(entity)
+                    except (HomeAssistantError, vol.Invalid):
+                        _LOGGER.warning('Home locks: an unlock window did not unlock a lock.')
+                ran[step['timerId']] = step['day']
+                opened[step['timerId']] = {'day': step['day'], 'ends': step['ends'], 'entityIds': step['entityIds'], 'passage': passage}
+                if done:
+                    self.window_told(step['timerId'], 'opened', done, now)
+            else:
+                await self.close_window(step['entityIds'], step['passage'])
+                del opened[step['timerId']]
+                closing[step['timerId']] = {'entityIds': step['entityIds'], 'passage': step['passage'], 'at': logic.now_iso(now), 'tries': 1}
+        # A door the window locked: check it locked; try again, then tell Kinekt.
+        for timer_id, info in list(closing.items()):
+            if now - logic._when(info['at']) < datetime.timedelta(seconds=logic.CLOSE_CHECK_SECONDS):
+                continue
+            changed = True
+            stuck = [e for e in info['entityIds'] if getattr(self.hass.states.get(e), 'state', None) != 'locked']
+            if stuck and info['tries'] < logic.CLOSE_TRIES:
+                await self.close_window(stuck, [e for e in info['passage'] if e in stuck])
+                closing[timer_id] = {**info, 'entityIds': stuck, 'at': logic.now_iso(now), 'tries': info['tries'] + 1}
+                continue
+            del closing[timer_id]
+            if stuck:
+                _LOGGER.warning('Home locks: an unlock window ended, but %s lock(s) did not lock.', len(stuck))
+                self.window_told(timer_id, 'not_locked', stuck, now)
+        if changed:
+            # Kept two days even for a window Kinekt dropped, so one paused and resumed doesn't open twice that day.
+            since = (now - datetime.timedelta(days=2)).date().isoformat()
+            self.ledger['windowRuns'] = {k: v for k, v in ran.items() if v >= since}
+            await self.save()
+
+    async def close_window(self, entities, passage):
+        for entity in entities:
+            try:
+                if entity in passage:
+                    await self.hass.services.async_call('kkhome', 'set_passage_mode', {'entity_id': entity, 'on': False}, blocking=True)
+            except (HomeAssistantError, vol.Invalid):
+                _LOGGER.warning('Home locks: Passage Mode did not turn off.')
+            await self.lock_now(entity, 'An unlock window ending')
+
+    async def flush_window_reports(self):
+        for report in list(self.ledger.get('windowReports') or []):
+            try:
+                await self.request('/v1/home-bridge/locks/windows/report', report)
+            except KinektHTTPError:
+                pass  # Kinekt has no such window any more: nothing to tell.
+            except (KinektAuthError, KinektUnreachable, BridgeError):
+                break
+            self.ledger['windowReports'].remove(report)
+            await self.save()
+
+    def code_driver(self, entity):
+        """How Kinekt can put a door code on this lock (1.5), or None: KK Home (kkhome 0.2 or newer), or Z-Wave JS and
+        ZHA once the family gives Kinekt code slots in the options. Never while locks from Kinekt are off."""
+        if not self.allow_locks or not isinstance(entity, str) or not entity.startswith('lock.'):
+            return None
+        entry = er.async_get(self.hass).async_get(entity)
+        platform = entry.platform if entry else None
+        services = logic.CODE_SERVICES.get(platform)
+        if not services or not self.hass.services.has_service(platform, services[0]):
+            return None
+        if platform != 'kkhome' and not self.code_slots:
+            return None
+        return platform
+
+    async def set_code(self, driver, entity, code, slot):
+        """Put a code on a lock; the slot it's in. KK Home keeps the window itself and chooses the slot."""
+        if driver == 'kkhome':
+            answer = await self.hass.services.async_call('kkhome', 'set_code', {'entity_id': entity, 'code': code['code'], 'name': code['name'][:20],
+                                                                               'starts': code['startsAt'], 'ends': code['endsAt']}, blocking=True, return_response=True)
+            return int(answer[entity]['slot'])
+        field = 'usercode' if driver == 'zwave_js' else 'user_code'
+        await self.hass.services.async_call(driver, logic.CODE_SERVICES[driver][0], {'entity_id': entity, 'code_slot': slot, field: code['code']}, blocking=True)
+        return slot
+
+    async def clear_code(self, driver, entity, slot):
+        if driver == 'kkhome':
+            await self.hass.services.async_call('kkhome', 'clear_code', {'entity_id': entity, 'slot': slot}, blocking=True)
+        else:
+            await self.hass.services.async_call(driver, logic.CODE_SERVICES[driver][1], {'entity_id': entity, 'code_slot': slot}, blocking=True)
+
+    def code_state(self, code_id, entity, state, message=None):
+        """Tell Kinekt where a code stands on a lock, once per change."""
+        key, said = f'{code_id}:{entity}', f'{state}|{message or ""}'
+        told = self.ledger.setdefault('codeTold', {})
+        if told.get(key) == said:
+            return
+        told[key] = said
+        report = {'codeId': code_id, 'entityId': entity, 'state': state}
+        if message:
+            report['message'] = message[:200]
+        self.ledger.setdefault('codeReports', []).append(report)
+
+    async def run_codes(self, now=None):
+        """Door codes (1.5): on at once on a KK Home lock (it keeps the window), at the start on others; off at the
+        end, when Kinekt drops one, or when the family turns locks from Kinekt off here."""
+        have = self.ledger.setdefault('codesOn', {})
+        desired = self.ledger.get('lockCodes')
+        if not self.allow_locks:
+            desired = []
+        if desired is None or (not desired and not have):
+            return
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        retry = self.ledger.setdefault('codeRetry', {})
+        later = logic.now_iso(now + datetime.timedelta(minutes=logic.CODE_RETRY_MINUTES))
+        for step in logic.code_steps(desired, have, retry, now):
+            code_id, entity, key = step['codeId'], step['entityId'], f"{step['codeId']}:{step['entityId']}"
+            if step['op'] == 'state':
+                self.code_state(code_id, entity, step['state'])
+            elif step['op'] == 'clear':
+                info, done = have[code_id][entity], True
+                try:
+                    await self.clear_code(step['driver'], entity, step['slot'])
+                except (HomeAssistantError, vol.Invalid, KeyError, ValueError, TypeError):
+                    _LOGGER.warning('Home locks: a door code did not come off a lock; trying again later.')
+                    info['tries'] = info.get('tries', 0) + 1
+                    info['next'] = later
+                    done = False
+                if done or info['tries'] >= logic.CLEAR_TRIES:
+                    del have[code_id][entity]
+                    if not have[code_id]:
+                        del have[code_id]
+                    self.code_state(code_id, entity, 'off' if done else 'failed', None if done else "Kinekt couldn't take this code off. Remove it on the lock.")
+            else:
+                driver = self.code_driver(entity)
+                if not driver:
+                    self.code_state(code_id, entity, 'unsupported', "This lock can't take a code from Kinekt.")
+                    continue
+                if driver != 'kkhome' and now < step['starts']:
+                    self.code_state(code_id, entity, 'scheduled')
+                    continue
+                slot = None
+                if driver != 'kkhome':
+                    used = {info.get('slot') for locks in have.values() for other, info in locks.items() if other == entity}
+                    slot = next((n for n in self.code_slots if n not in used), None)
+                    if slot is None:
+                        retry[key] = later
+                        self.code_state(code_id, entity, 'failed', 'No free code slot. Give Kinekt more code slots in its options in Home Assistant.')
+                        continue
+                try:
+                    slot = await self.set_code(driver, entity, step['code'], slot)
+                except (HomeAssistantError, vol.Invalid, KeyError, ValueError, TypeError) as error:
+                    _LOGGER.warning('Home locks: a lock did not take a door code; trying again later.')
+                    retry[key] = later
+                    self.code_state(code_id, entity, 'failed', str(error) or 'The lock refused the code.')
+                    continue
+                retry.pop(key, None)
+                have.setdefault(code_id, {})[entity] = {'driver': driver, 'slot': slot}
+                self.code_state(code_id, entity, 'on' if now >= step['starts'] else 'scheduled')
+        # Forget what's done with: retries and answers for codes Kinekt no longer has and no lock holds.
+        live = {code['id'] for code in desired} | set(have)
+        self.ledger['codeRetry'] = {k: v for k, v in retry.items() if k.split(':')[0] in live}
+        self.ledger['codeTold'] = {k: v for k, v in (self.ledger.get('codeTold') or {}).items() if k.split(':')[0] in live}
+        await self.save()
+
+    async def flush_code_reports(self):
+        for report in list(self.ledger.get('codeReports') or []):
+            try:
+                await self.request('/v1/home-bridge/locks/codes/report', report)
+            except KinektHTTPError:
+                # Kinekt has no such code any more (removed, or an older Kinekt): nothing to tell.
+                pass
+            except (KinektAuthError, KinektUnreachable, BridgeError):
+                break
+            self.ledger['codeReports'].remove(report)
+            await self.save()
+
     async def run_routines(self, now=None):
         """Schedules whose time has come, from the ledger; a light a trip is holding is left alone."""
         kept = self.ledger.get('lights') or {}
@@ -318,6 +661,285 @@ class KinektBridge:
             self.ledger['routineRuns'] = {key: day for key, day in ran.items() if key in ids}
             await self.save()
             _LOGGER.info('Home lights: %s schedule(s) ran.', len(due))
+
+    # 1.7 (#436): TVs.
+    def platform_of(self, entity):
+        entry = er.async_get(self.hass).async_get(entity)
+        return entry.platform if entry else None
+
+    def remote_of(self, entity):
+        """The remote entity on the same device as a shared TV or streaming box (Roku and Samsung make one), with its
+        integration: Kinekt's keys go there."""
+        registry = er.async_get(self.hass)
+        entry = registry.async_get(entity)
+        if not entry or not entry.device_id:
+            return None, None
+        for other in er.async_entries_for_device(registry, entry.device_id):
+            if other.domain == 'remote':
+                return other.entity_id, other.platform
+        return None, None
+
+    def media(self, selected):
+        """What each shared TV or streaming box is doing: the app on now, the apps it can open, whether it searches."""
+        out = []
+        for entity in selected:
+            if not entity.startswith('media_player.') or not logic.shareable(entity):
+                continue
+            current = self.hass.states.get(entity)
+            if current is not None:
+                out.append(logic.project_media(entity, current.state, dict(current.attributes), self.platform_of(entity)))
+        return out[:30]
+
+    def tv_on(self, tv):
+        """Whether the TV is on: the TV's own state, else the box's (None: can't tell)."""
+        entity = tv['screen'] or tv['box']
+        current = self.hass.states.get(entity)
+        return logic.tv_is_on(current.state if current else None)
+
+    async def media_call(self, service, entity, data=None):
+        await self.hass.services.async_call('media_player', service, {'entity_id': entity, **(data or {})}, blocking=True)
+
+    async def tv_action(self, tv, command):
+        """One press, ▶ Watch or an app, on shared devices only. On through the box (a Roku wakes the TV over HDMI);
+        off and volume through the TV (it passes volume to a soundbar); apps, keys and search through the box."""
+        selected = set(self.selected)
+        box = tv['box'] if tv['box'] in selected else None
+        screen = tv['screen'] if tv['screen'] in selected else None
+        if not box and not screen:
+            raise BridgeError('That TV is not shared.')
+        player, sound = box or screen, screen or box
+        action = command['action']
+        if action in ('on', 'watch'):
+            if self.tv_on(tv) is not True:
+                await self.media_call('turn_on', player)
+        elif action == 'off':
+            await self.media_call('turn_off', screen or box)
+        elif action in ('volume_up', 'volume_down'):
+            await self.media_call(action, sound)
+        elif action == 'mute':
+            current = self.hass.states.get(sound)
+            muted = bool(current and current.attributes.get('is_volume_muted'))
+            await self.media_call('volume_mute', sound, {'is_volume_muted': not muted})
+        elif action == 'play_pause':
+            await self.media_call('media_play_pause', player)
+        elif action == 'key':
+            remote, platform = self.remote_of(player)
+            key = logic.REMOTE_KEYS.get(platform, {}).get(command['key'])
+            if not remote or not key:
+                raise BridgeError('This TV has no remote keys Kinekt knows.')
+            await self.hass.services.async_call('remote', 'send_command', {'entity_id': remote, 'command': [key]}, blocking=True)
+        elif action == 'app':
+            await self.open_app(player, command['app'])
+        elif action == 'text':
+            await self.type_text(player, command['text'])
+        if action == 'watch':
+            # The TV takes a few seconds to wake; then a Roku opens the show itself when Kinekt knows its id in the app
+            # (1.7.5 Netflix; 1.7.6 Prime Video and Apple TV too, 'app-links'; 1.7.7 any app, 'show-links'); otherwise the app opens. Roku's search only when no app is known: since Roku OS 12.5 it can't
+            # launch anything, it just shows its search screen (TK, Dec 2: "watch still brings up search in roku").
+            for _ in range(16):
+                if self.tv_on(tv) is True:
+                    break
+                await asyncio.sleep(0.5)
+            platform = self.platform_of(player)
+            if platform in logic.ANDROID_TV:
+                # 1.8.0 (#503): an Android TV opens the show by its link (the app that owns the address opens it);
+                # without one, the app.
+                if command.get('link'):
+                    await self.media_call('play_media', player, {'media_content_type': 'url', 'media_content_id': command['link']})
+                    return
+            elif platform == 'roku':
+                if command.get('contentId') and await self.roku_open_show(player, command['contentId'], command['app']):
+                    return
+                current = self.hass.states.get(player)
+                has_app = bool(command.get('app')) and command['app'] in ((current.attributes.get('source_list') if current else None) or [])
+                if not has_app and self.hass.services.has_service('roku', 'search'):
+                    await self.hass.services.async_call('roku', 'search', {'entity_id': player, 'keyword': command['search']}, blocking=True)
+                    return
+            if command.get('app'):
+                await self.open_app(player, command['app'])
+
+    async def roku_open_show(self, player, content, app):
+        """1.7.5 (#496): the show itself, by its id in the app (Netflix's title id; 1.7.6, #501: Amazon's for Prime Video, the
+        show's tv.apple.com address for the Apple TV app; tried on TK's Roku, Dec 3): the app's
+        deep link (ECP launch/<channel> with contentId and mediaType=series), on the Roku's address from its Home
+        Assistant integration. False when that isn't known or the Roku says no: then the app opens.
+        1.7.2 and 1.7.4 asked Roku's search to launch the show (search/browse with provider-id and launch=true), but Roku
+        OS 12.5 and later ignore that and only show the search screen."""
+        host = self.roku_address(player)
+        if not host:
+            return False
+        timeout = aiohttp.ClientTimeout(total=6)
+        try:
+            async with self.session.get(f'http://{host}:8060/query/apps', timeout=timeout) as response:
+                if response.status != 200:
+                    return False
+                apps = (await response.content.read(LIMIT)).decode('utf-8', 'replace')
+            channel = logic.roku_channel(apps, app)
+            if not channel:
+                return False
+            async with self.session.post(f'http://{host}:8060/launch/{channel}', timeout=timeout,
+                                         params={'contentId': content, 'mediaType': 'series'}) as response:
+                return response.status in (200, 204)
+        except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
+            return False
+
+    def owner_of(self, player):
+        """The Home Assistant integration entry a TV or streaming box belongs to, or None."""
+        entry = er.async_get(self.hass).async_get(player)
+        return self.hass.config_entries.async_get_entry(entry.config_entry_id) if entry and entry.config_entry_id else None
+
+    def roku_address(self, player):
+        owner = self.owner_of(player)
+        return logic.roku_host((owner.data or {}).get('host') if owner else None)
+
+    async def type_text(self, player, text):
+        """1.9.0 (#504): type into the TV's open text box. A Roku types each letter (its ECP keypress Lit_); an Android TV
+        takes the words at once through the Android TV Remote connection Home Assistant already has (it has no service
+        for text, so the integration's own connection is used). The text is never logged: it may be a password."""
+        platform = self.platform_of(player)
+        if platform == 'roku':
+            host = self.roku_address(player)
+            if not host:
+                raise BridgeError('Kinekt can’t find this Roku’s address in Home Assistant.')
+            timeout = aiohttp.ClientTimeout(total=4)
+            try:
+                for letter in text:
+                    async with self.session.post(f'http://{host}:8060/keypress/Lit_{urllib.parse.quote(letter, safe="")}', timeout=timeout) as response:
+                        if response.status not in (200, 202, 204):
+                            raise BridgeError('The Roku didn’t take the typing.')
+            except (aiohttp.ClientError, asyncio.TimeoutError) as problem:
+                raise BridgeError('The Roku didn’t take the typing.') from problem
+            return
+        if platform in logic.ANDROID_TV:
+            owner = self.owner_of(player)
+            api = getattr(owner, 'runtime_data', None) if owner else None
+            if api is None or not hasattr(api, 'send_text'):
+                raise BridgeError('Home Assistant’s Android TV connection isn’t ready.')
+            try:
+                api.send_text(text)
+            except Exception as problem:  # the library's ConnectionClosed, or anything it changes to
+                raise BridgeError('The TV didn’t take the typing.') from problem
+            return
+        raise BridgeError('This TV can’t be typed on from Kinekt.')
+
+    async def open_app(self, player, app):
+        if self.platform_of(player) in logic.ANDROID_TV:
+            # 1.8.0 (#503): by an address the app owns (Android TV doesn't list its apps, so any Kinekt knows).
+            known = logic.ANDROID_APPS.get(app)
+            if not known:
+                raise BridgeError('That app is not on this TV.')
+            await self.media_call('play_media', player, {'media_content_type': 'url', 'media_content_id': known[1]})
+            return
+        current = self.hass.states.get(player)
+        if not current or app not in (current.attributes.get('source_list') or []):
+            raise BridgeError('That app is not on this TV.')
+        await self.media_call('select_source', player, {'source': app})
+
+    async def take_tvs(self, tvs):
+        """Kinekt's TVs: keep them and their bedtimes (they run from the ledger, connection or not), then run what's
+        asked now."""
+        self.tvs = tvs
+        if tvs['tvs'] is not None:
+            self.ledger['tvs'] = {'timezone': tvs['timezone'], 'tvs': tvs['tvs']}
+            await self.save()
+        self.queue_tv_commands(tvs['commands'])
+        await self.run_tv_bedtimes()
+        await self.flush_tv_reports()
+
+    def queue_tv_commands(self, commands):
+        """Each press once, taken only within its 20 seconds, then run in order beside everything else (1.7.2: before,
+        a TV waking held up the next answer from Kinekt, and presses behind it ran out of time)."""
+        skip = set(self.ledger.get('tvCommandsDone') or []) | self.tv_queued
+        for command in logic.due_commands(commands, skip, datetime.datetime.now(datetime.timezone.utc)):
+            self.tv_queue.append(command)
+            self.tv_queued.add(command['id'])
+        if self.tv_queue and (self.tv_task is None or self.tv_task.done()):
+            self.tv_task = self.hass.async_create_background_task(self.run_tv_queue(), 'Kinekt TV presses')
+
+    async def tv_presses_done(self):
+        """Until every press taken so far has run (tests, and a check-in that wants the reports)."""
+        while self.tv_task is not None and not self.tv_task.done():
+            await asyncio.shield(self.tv_task)
+
+    async def run_tv_queue(self):
+        while self.tv_queue:
+            await self.run_tv_command(self.tv_queue.pop(0))
+            if self.status != 'unreachable':
+                await self.flush_tv_reports()
+
+    async def run_tv_command(self, command):
+        """One press, at most TV_PRESS_SECONDS; how it went goes back to Kinekt."""
+        tvs = {tv['id']: tv for tv in (self.ledger.get('tvs') or {}).get('tvs') or []}
+        status = 'failed'
+        tv = tvs.get(command['tvId'])
+        if tv:
+            try:
+                await asyncio.wait_for(self.tv_action(tv, command), const.TV_PRESS_SECONDS)
+                status = 'done'
+            except asyncio.TimeoutError:
+                _LOGGER.warning('Home TVs: a TV took too long to do what Kinekt asked.')
+            except (HomeAssistantError, BridgeError, vol.Invalid, aiohttp.ClientError):
+                _LOGGER.warning('Home TVs: a TV did not do what Kinekt asked.')
+            except Exception:  # pylint: disable=broad-except
+                # Whatever a TV's integration raises, this press failed and the ones behind it still run.
+                _LOGGER.exception('Home TVs: a TV raised an error Kinekt did not expect.')
+        self.ledger['tvCommandsDone'] = (list(self.ledger.get('tvCommandsDone') or []) + [command['id']])[-100:]
+        self.ledger.setdefault('tvReports', []).append({'commandId': command['id'], 'status': status})
+        self.tv_queued.discard(command['id'])
+        await self.save()
+
+    async def flush_tv_reports(self):
+        for report in list(self.ledger.get('tvReports') or []):
+            try:
+                await self.request('/v1/home-bridge/tvs/report', report)
+            except KinektHTTPError as error:
+                # 1.7.2: Kinekt restarting (a deploy) or busy: kept for the next try, not dropped.
+                if error.status == 404 or error.status == 429 or error.status >= 500:
+                    break
+            except (KinektAuthError, KinektUnreachable, BridgeError):
+                break
+            if report in self.ledger.get('tvReports', []):
+                self.ledger['tvReports'].remove(report)
+                await self.save()
+
+    async def turn_tv_off(self, tv, why):
+        entity = tv['screen'] if tv['screen'] in self.selected else tv['box'] if tv['box'] in self.selected else None
+        if not entity:
+            return
+        try:
+            await self.media_call('turn_off', entity)
+        except (HomeAssistantError, vol.Invalid):
+            _LOGGER.warning('Home TVs: %s did not turn a TV off.', why)
+
+    async def run_tv_bedtimes(self, now=None):
+        """Bedtimes from the ledger: off at the time (once a night; a paused night is skipped); with kids' rules, a TV
+        turned on in its kept-off hours goes off again, at most once a minute."""
+        kept = self.ledger.get('tvs') or {}
+        tvs, zone = kept.get('tvs') or [], kept.get('timezone')
+        if not tvs or not zone:
+            return
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        ran = dict(self.ledger.get('tvBedtimeRuns') or {})
+        by_id = {tv['id']: tv for tv in tvs}
+        due = logic.due_bedtimes(tvs, ran, now, zone)
+        for item in due:
+            tv = by_id[item['tvId']]
+            if item['run'] and self.tv_on(tv) is not False:
+                await self.turn_tv_off(tv, 'A bedtime')
+            ran[item['bedtimeId']] = item['night']
+        last = dict(self.ledger.get('tvKeptOff') or {})
+        for tv in tvs:
+            if logic.kept_off(tv, now, zone) and self.tv_on(tv) is True:
+                then = last.get(tv['id'])
+                if then and now - logic._when(then) < datetime.timedelta(seconds=logic.KEEP_OFF_SECONDS):
+                    continue
+                await self.turn_tv_off(tv, 'Kids\' rules')
+                last[tv['id']] = logic.now_iso(now)
+        ids = {b['id'] for tv in tvs for b in tv['bedtimes']}
+        if due or last != (self.ledger.get('tvKeptOff') or {}):
+            self.ledger['tvBedtimeRuns'] = {k: v for k, v in ran.items() if k in ids}
+            self.ledger['tvKeptOff'] = {k: v for k, v in last.items() if k in by_id}
+            await self.save()
 
     async def revoke(self):
         """Disconnected in Kinekt: put every device back and ask the owner to pair again."""
@@ -371,6 +993,25 @@ class KinektBridge:
                 await self.run_routines()
             except (HomeAssistantError, BridgeError, ValueError, KeyError, TypeError):
                 _LOGGER.warning('Home lights: a schedule could not run.')
+            try:
+                # 1.5: lock timers and door codes starting or ending, from the ledger; what happened goes to Kinekt
+                # when it can be reached.
+                await self.run_windows()
+                await self.run_lock_timers()
+                await self.run_codes()
+                if self.ledger.get('codeReports') and self.status != 'unreachable':
+                    await self.flush_code_reports()
+                if self.ledger.get('windowReports') and self.status != 'unreachable':
+                    await self.flush_window_reports()
+            except (HomeAssistantError, BridgeError, ValueError, KeyError, TypeError):
+                _LOGGER.warning('Home locks: a timer or door code could not run.')
+            try:
+                # 1.7: TV bedtimes, from the ledger.
+                await self.run_tv_bedtimes()
+                if self.ledger.get('tvReports') and self.status != 'unreachable':
+                    await self.flush_tv_reports()
+            except (HomeAssistantError, BridgeError, ValueError, KeyError, TypeError):
+                _LOGGER.warning('Home TVs: a bedtime could not run.')
 
     async def apply(self, answer):
         """What /wait said: what to share, a device-list request, and the effects to have on."""
@@ -378,6 +1019,8 @@ class KinektBridge:
         selected = logic.validate_selection(config)
         desired = logic.validate_desired({'effects': answer.get('effects')})
         lights = logic.validate_lights(answer.get('lights'))
+        locks = logic.validate_locks(answer.get('locks'))
+        tvs = logic.validate_tvs(answer.get('tvs'))
         etag = answer.get('etag')
         if not isinstance(etag, str) or len(etag) > 80:
             raise BridgeError('Kinekt returned an invalid answer.')
@@ -390,8 +1033,11 @@ class KinektBridge:
                     await self.share_catalog(config['catalogRequest'])
                 except KinektHTTPError:
                     _LOGGER.info('Home device list: Kinekt could not accept the result.')
+            await self.reconnect(logic.validate_reconnects(config, selected))
             await self.effects_cycle(desired=desired)
             await self.take_lights(lights)
+            await self.take_locks(locks)
+            await self.take_tvs(tvs)
             self.etag = etag
 
     async def listen(self):
@@ -434,7 +1080,16 @@ class KinektBridge:
                     return
                 await asyncio.sleep(pause)
                 pause = min(pause * 2, 300)
-            except (KinektUnreachable, BridgeError, HomeAssistantError, ValueError, KeyError, TypeError):
+            except (KinektUnreachable, BridgeError, HomeAssistantError, ValueError, KeyError, TypeError) as problem:
+                # 1.7.3: said once per kind of problem, so a stuck answer shows in the log (Nov 26: the remote stopped
+                # with nothing logged).
+                said = f'{type(problem).__name__}: {problem}'[:200]
+                if said != self.last_listen_problem:
+                    self.last_listen_problem = said
+                    if isinstance(problem, KinektUnreachable):
+                        _LOGGER.info('Kinekt home bridge: waiting on Kinekt failed (%s).', said)
+                    else:
+                        _LOGGER.warning('Kinekt home bridge: an answer from Kinekt could not be used.', exc_info=problem)
                 await asyncio.sleep(pause)
                 pause = min(pause * 2, 300)
 
