@@ -42,7 +42,8 @@ def validate_selection(selection):
     if not isinstance(selection, dict):
         raise BridgeError('Kinekt returned an invalid home selection.')
     selected = selection.get('entityIds')
-    if not isinstance(selected, list) or not 1 <= len(selected) <= 30 or len(set(selected)) != len(selected) or not all(valid_entity(e) for e in selected):
+    # 1.11 (#579): an empty selection is fine: paired with a name only, nothing shared until the owner picks devices.
+    if not isinstance(selected, list) or not 0 <= len(selected) <= 30 or len(set(selected)) != len(selected) or not all(valid_entity(e) for e in selected):
         raise BridgeError('Kinekt returned an invalid home entity selection.')
     return selected
 

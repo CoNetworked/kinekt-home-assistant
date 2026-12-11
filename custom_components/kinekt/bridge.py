@@ -183,7 +183,8 @@ class KinektBridge:
             # 1.5: lock timers, and which shared locks can take a door code. 1.6: unlock windows.
             # 1.7: TVs (Remote Mode, ▶ Watch, bedtimes), and what each shared TV or streaming box is doing.
             # 1.10: reconnecting a washer or dryer whose readings have stopped (#543).
-            report['features'] = (['lights', 'locks', 'lock-timers', 'unlock-windows'] if self.allow_locks else ['lights']) + ['tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect']
+            # 1.11: an empty selection is fine (#579), so Kinekt lets the owner share nothing.
+            report['features'] = (['lights', 'locks', 'lock-timers', 'unlock-windows'] if self.allow_locks else ['lights']) + ['tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection']
             report['codeLocks'] = [e for e in selected if self.code_driver(e)]
             report['media'] = self.media(selected)
         await self.send('/v1/home-bridge/report', report)

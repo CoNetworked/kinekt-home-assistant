@@ -150,6 +150,20 @@ async def test_device_list_has_names_and_ids_only(hass: HomeAssistant, aioclient
     assert catalog['entities'] == [{'entityId': 'light.porch', 'name': 'Porch light'}, {'entityId': 'sensor.kitchen', 'name': 'sensor.kitchen'}, {'entityId': 'sun.sun', 'name': 'sun.sun'}]
 
 
+async def test_paired_with_nothing_shared_yet_checks_in_and_shares_the_device_list(hass: HomeAssistant, aioclient_mock):
+    """1.11 (#579): paired with a name only, nothing is shared until the owner picks devices: it checks in, says it copes
+    with an empty selection, and still answers Kinekt's ask for the device list."""
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('sensor.kitchen', '21', {'friendly_name': 'Kitchen'})
+    request = {'operationId': '7d2b8f3c-0000-4000-8000-0000000000bb', 'expiresAt': iso(datetime.timedelta(minutes=10))}
+    kinekt(aioclient_mock, config={'entityIds': [], 'catalogRequest': request})
+    await setup(hass, aioclient_mock)
+    [report] = sent(aioclient_mock, '/v1/home-bridge/report')
+    assert report['status'] == 'connected' and report['states'] == [] and 'empty-selection' in report['features']
+    [catalog] = sent(aioclient_mock, '/v1/home-bridge/catalog')
+    assert catalog['status'] == 'ready' and {'entityId': 'sensor.kitchen', 'name': 'Kitchen'} in catalog['entities']
+
+
 async def test_effect_turns_on_then_restores_at_the_deadline_even_offline(hass: HomeAssistant, aioclient_mock):
     hass.states.async_set('sun.sun', 'above_horizon')
     hass.states.async_set('light.porch', 'off', {'friendly_name': 'Porch light'})
@@ -357,7 +371,7 @@ async def test_a_light_turned_off_now_from_kinekt(hass: HomeAssistant, aioclient
     assert hass.states.get('light.porch').state == 'off'
     assert await until(lambda: sent(aioclient_mock, '/v1/home-bridge/lights/report'))
     assert sent(aioclient_mock, '/v1/home-bridge/lights/report')[0] == {'commandId': COMMAND, 'status': 'done'}
-    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect']
+    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection']
     # The same request again (Kinekt hasn't heard yet): it doesn't run twice.
     await bridge.take_lights(logic.validate_lights(lights([off])))
     assert calls == ['turn_off']
@@ -457,7 +471,7 @@ async def test_a_kinekt_restarting_is_not_an_older_kinekt(hass: HomeAssistant, a
     assert await until(lambda: not bridge.legacy and bridge.unwatch is not None, seconds=5)
     await bridge.check_in(fetch=False)
     reports = sent(aioclient_mock, '/v1/home-bridge/report')
-    assert reports and reports[-1].get('features') == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect']
+    assert reports and reports[-1].get('features') == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection']
 
 
 
@@ -494,7 +508,7 @@ async def test_kinekt_cannot_move_a_lock_until_the_family_allows_it(hass: HomeAs
     assert hass.states.get('lock.garage_door').state == 'locked'
     assert sent(aioclient_mock, '/v1/home-bridge/locks/report')[0] == {'commandId': LOCK_COMMAND, 'status': 'failed'}
     report = sent(aioclient_mock, '/v1/home-bridge/report')[0]
-    assert report['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect']
+    assert report['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection']
     # The lock's state is shared like any reading (only its state, no attributes).
     assert {'entityId': 'lock.garage_door', 'state': 'locked', 'unit': None} in report['states']
 
@@ -515,7 +529,7 @@ async def test_with_the_option_on_kinekt_locks_and_unlocks_once(hass: HomeAssist
     assert result['type'] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     assert entry.options[CONF_ALLOW_LOCKS] is True and bridge.allow_locks is True
-    assert await until(lambda: any(r.get('features') == ['lights', 'locks', 'lock-timers', 'unlock-windows', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect'] for r in sent(aioclient_mock, '/v1/home-bridge/report')))
+    assert await until(lambda: any(r.get('features') == ['lights', 'locks', 'lock-timers', 'unlock-windows', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection'] for r in sent(aioclient_mock, '/v1/home-bridge/report')))
 
     unlock = {'id': LOCK_COMMAND, 'entityId': 'lock.garage_door', 'command': 'unlock', 'expiresAt': iso(datetime.timedelta(minutes=2))}
     await bridge.run_lock_commands(logic.validate_locks({'commands': [unlock]})['commands'])

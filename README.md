@@ -83,11 +83,14 @@ folder and restart Home Assistant.
 
 ## Connect
 
-1. In the Kinekt app, as the household's owner: **Family → Home Assistant**. Choose what your family
-   will see and pair. Kinekt shows a pairing code once.
+1. In the Kinekt app, as the household's owner: **Family → Kitchen tablet & fridge page → Home Assistant**. Give the
+   connection a name and pair; Kinekt shows a pairing code once. Nothing is shared yet (1.11).
 2. In Home Assistant: **Settings → Devices & services → Add integration → Kinekt**, and paste the code.
+3. Back in Kinekt, once it says Connected: **Family → Home Assistant → Connection & advanced → Get the list from Home
+   Assistant**, then **Choose what to share** by name. Or add a washer, grill, hot tub, lock or TV from its own section.
 
-Within a minute, Kinekt says "Last bridge contact just now."
+**1.11:** pairs with nothing shared, so you never type entity IDs; it checks in, answers Kinekt's ask for the device list,
+and shares only what you pick. Kinekt may leave a 1.11 connection sharing nothing; 1.10 and older need at least one.
 
 ## Disconnect
 
