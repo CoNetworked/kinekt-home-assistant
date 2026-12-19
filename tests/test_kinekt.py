@@ -381,6 +381,89 @@ async def test_a_light_turned_off_now_from_kinekt(hass: HomeAssistant, aioclient
     assert calls == ['turn_off']
 
 
+async def test_a_plug_that_dropped_off_gets_its_tap_when_it_is_back(hass: HomeAssistant, aioclient_mock):
+    """TK, Dec 19 (#655): Tapo plug 1 dropped off Matter for two minutes and "on" was lost. Now it's tried again once
+    Home Assistant has it back, Kinekt hears "done" then; a tap that never gets through is "failed" when it expires."""
+    from homeassistant.exceptions import HomeAssistantError
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('switch.tree_plug', 'off')
+    calls, down = [], {'now': True}
+
+    async def handle(call):
+        calls.append(call.service)
+        if down['now']:
+            raise HomeAssistantError('peer-ack-missing')
+        hass.states.async_set('switch.tree_plug', 'on' if call.service == 'turn_on' else 'off')
+    hass.services.async_register('switch', 'turn_on', handle)
+    hass.services.async_register('switch', 'turn_off', handle)
+    on = {'id': COMMAND, 'entityId': 'switch.tree_plug', 'command': 'turn_on', 'expiresAt': iso(datetime.timedelta(minutes=5))}
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun']}, wait={'etag': 'e1', 'config': {'entityIds': ['sun.sun']}, 'effects': [], 'checkInSeconds': 600})
+    entry = await setup(hass, aioclient_mock)
+    bridge = entry.runtime_data
+    assert await until(lambda: bridge.etag == 'e1')
+    bridge.revoked = True
+    await bridge.take_lights(logic.validate_lights(lights([on])))
+    assert calls == ['turn_on']
+    assert not sent(aioclient_mock, '/v1/home-bridge/lights/report'), 'not failed yet'
+    now = datetime.datetime.now(datetime.timezone.utc)
+    await bridge.retry_lights(now + datetime.timedelta(seconds=5))
+    assert calls == ['turn_on'], 'not again at once'
+    hass.states.async_set('switch.tree_plug', 'unavailable')
+    await bridge.retry_lights(now + datetime.timedelta(seconds=40))
+    assert calls == ['turn_on'], 'not while Home Assistant has lost it'
+    hass.states.async_set('switch.tree_plug', 'off')
+    down['now'] = False
+    await bridge.retry_lights(now + datetime.timedelta(seconds=70))
+    assert calls == ['turn_on', 'turn_on'] and hass.states.get('switch.tree_plug').state == 'on'
+    assert sent(aioclient_mock, '/v1/home-bridge/lights/report')[-1] == {'commandId': COMMAND, 'status': 'done'}
+    assert bridge.ledger['lightRetries'] == []
+    # One that never gets through: "failed" once it expires, and not tried after.
+    down['now'] = True
+    off = dict(on, id='7d2b8f3c-0000-4000-8000-0000000000c3', command='turn_off')
+    await bridge.take_lights(logic.validate_lights(lights([off])))
+    await bridge.retry_lights(now + datetime.timedelta(minutes=6))
+    assert sent(aioclient_mock, '/v1/home-bridge/lights/report')[-1] == {'commandId': off['id'], 'status': 'failed'}
+    assert bridge.ledger['lightRetries'] == [] and calls == ['turn_on', 'turn_on', 'turn_off']
+    # A newer tap wins: the older one is said failed and isn't tried again.
+    first = dict(on, id='7d2b8f3c-0000-4000-8000-0000000000c4')
+    await bridge.take_lights(logic.validate_lights(lights([first])))
+    down['now'] = False
+    second = dict(on, id='7d2b8f3c-0000-4000-8000-0000000000c5', command='turn_off')
+    await bridge.take_lights(logic.validate_lights(lights([second])))
+    reports = sent(aioclient_mock, '/v1/home-bridge/lights/report')
+    assert {'commandId': first['id'], 'status': 'failed'} in reports and reports[-1] == {'commandId': second['id'], 'status': 'done'}
+    assert bridge.ledger['lightRetries'] == []
+
+
+async def test_a_schedule_tries_again_for_its_ten_minutes(hass: HomeAssistant, aioclient_mock):
+    """The tree lights on at sunset with the plug off Matter for a few minutes: on when it's back, within 10 minutes."""
+    from homeassistant.exceptions import HomeAssistantError
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('switch.tree_plug', 'off')
+    calls, down = [], {'now': True}
+
+    async def handle(call):
+        calls.append(call.service)
+        if down['now']:
+            raise HomeAssistantError('peer-ack-missing')
+        hass.states.async_set('switch.tree_plug', 'on')
+    hass.services.async_register('switch', 'turn_on', handle)
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun']}, wait={'etag': 'e1', 'config': {'entityIds': ['sun.sun']}, 'effects': [], 'checkInSeconds': 600})
+    entry = await setup(hass, aioclient_mock)
+    bridge = entry.runtime_data
+    assert await until(lambda: bridge.etag == 'e1')
+    bridge.revoked = True
+    routine = {'id': ROUTINE, 'entityIds': ['switch.tree_plug'], 'command': 'turn_on', 'at': {'kind': 'time', 'time': '17:00'}, 'days': [1, 2, 3, 4, 5, 6, 7]}
+    await bridge.take_lights(logic.validate_lights(lights(routines=[routine])))
+    at = datetime.datetime(2026, 12, 19, 17, 0, 30, tzinfo=zoneinfo.ZoneInfo('America/Denver'))
+    await bridge.run_routines(at)
+    assert calls == ['turn_on'] and len(bridge.ledger['lightRetries']) == 1
+    down['now'] = False
+    await bridge.retry_lights(at + datetime.timedelta(minutes=3))
+    assert calls == ['turn_on', 'turn_on'] and hass.states.get('switch.tree_plug').state == 'on'
+    assert bridge.ledger['lightRetries'] == []
+
+
 async def test_a_schedule_runs_once_at_its_time_and_a_trip_wins(hass: HomeAssistant, aioclient_mock):
     """Kitchen off at 8:30 PM every day: once that evening, not again; a light a trip is holding is left alone."""
     hass.states.async_set('sun.sun', 'above_horizon')

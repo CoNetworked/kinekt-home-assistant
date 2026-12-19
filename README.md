@@ -89,6 +89,9 @@ folder and restart Home Assistant.
 3. Back in Kinekt, once it says Connected: **Family → Home Assistant → Connection & advanced → Get the list from Home
    Assistant**, then **Choose what to share** by name. Or add a washer, grill, hot tub, lock or TV from its own section.
 
+**1.12:** a light or plug that doesn't change (a Wi-Fi plug off Matter for a minute) is tried again once Home Assistant
+has it back: a tap from Kinekt until it expires, a schedule for its 10 minutes.
+
 **1.11:** pairs with nothing shared, so you never type entity IDs; it checks in, answers Kinekt's ask for the device list,
 and shares only what you pick. Kinekt may leave a 1.11 connection sharing nothing; 1.10 and older need at least one.
 

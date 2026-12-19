@@ -335,19 +335,71 @@ class KinektBridge:
         await self.run_routines()
 
     async def run_commands(self, commands):
-        """On or off now. Each request runs once; how it went goes back to Kinekt (and retries if that fails)."""
+        """On or off now. Each request runs once; how it went goes back to Kinekt (and retries if that fails). One that
+        fails (1.12, #655: a Wi-Fi plug off Matter for a minute) is tried again until it expires; see retry_lights."""
         done = list(self.ledger.get('commandsDone') or [])
         for command in logic.due_commands(commands, set(done), datetime.datetime.now(datetime.timezone.utc)):
+            self.drop_light_retries(command['entityId'])
             try:
                 await self.call_service(command)
                 status = 'done'
-            except (HomeAssistantError, BridgeError):
-                status = 'failed'
-                _LOGGER.warning('Home lights: a light did not change.')
+            except (HomeAssistantError, BridgeError) as error:
+                status = None
+                self.ledger.setdefault('lightRetries', []).append({'entityId': command['entityId'], 'command': command['command'], 'until': command['expiresAt'], 'commandId': command['id'], 'after': logic.retry_after()})
+                _LOGGER.info('Home lights: %s did not change (%s); trying again when it answers.', command['entityId'], type(error).__name__)
             done = (done + [command['id']])[-100:]
             self.ledger['commandsDone'] = done
-            self.ledger.setdefault('lightReports', []).append({'commandId': command['id'], 'status': status})
+            if status:
+                self.ledger.setdefault('lightReports', []).append({'commandId': command['id'], 'status': status})
             await self.save()
+        await self.flush_light_reports()
+
+    def drop_light_retries(self, entity):
+        """A newer tap or schedule for a device wins over trying an older one again; an older tap is then said failed."""
+        kept = []
+        for item in self.ledger.get('lightRetries') or []:
+            if item.get('entityId') != entity:
+                kept.append(item)
+            elif item.get('commandId'):
+                self.ledger.setdefault('lightReports', []).append({'commandId': item['commandId'], 'status': 'failed'})
+        self.ledger['lightRetries'] = kept
+
+    async def retry_lights(self, now=None):
+        """1.12 (#655): an on or off that didn't take, tried again once Home Assistant has the device back, until the tap
+        expires (a schedule's: its 10 minutes). Run with the schedules, every 30 seconds."""
+        retries = list(self.ledger.get('lightRetries') or [])
+        if not retries:
+            return
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        kept = []
+        for item in retries:
+            try:
+                until, after = logic._when(item['until']), logic._when(item.get('after') or item['until'])
+                action = {'entityId': item['entityId'], 'command': item['command']}
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            status = None
+            if until <= now:
+                status = 'failed'
+                _LOGGER.warning('Home lights: %s did not change; it did not answer in time.', item['entityId'])
+            elif now >= after or not item.get('after'):
+                state = self.hass.states.get(item['entityId'])
+                if state is not None and state.state not in ('unavailable', 'unknown'):
+                    try:
+                        await self.call_service(action)
+                        status = 'done'
+                        _LOGGER.info('Home lights: %s changed on a second try.', item['entityId'])
+                    except (HomeAssistantError, BridgeError):
+                        pass
+            if status is None:
+                kept.append(item)
+            elif item.get('commandId'):
+                self.ledger.setdefault('lightReports', []).append({'commandId': item['commandId'], 'status': status})
+        self.ledger['lightRetries'] = kept
+        await self.save()
+        await self.flush_light_reports()
+
+    async def flush_light_reports(self):
         for report in list(self.ledger.get('lightReports') or []):
             try:
                 await self.request('/v1/home-bridge/lights/report', report)
@@ -649,12 +701,16 @@ class KinektBridge:
             return
         ran = dict(self.ledger.get('routineRuns') or {})
         due = logic.due_routines(routines, ran, now or datetime.datetime.now(datetime.timezone.utc), kept.get('timezone'), self.sun, logic.held_devices(self.ledger))
+        until = ((now or datetime.datetime.now(datetime.timezone.utc)) + datetime.timedelta(minutes=logic.GRACE_MINUTES)).isoformat()
         for item in due:
             for action in item['actions']:
+                self.drop_light_retries(action['entityId'])
                 try:
                     await self.call_service(action)
                 except (HomeAssistantError, BridgeError):
-                    _LOGGER.warning('Home lights: a scheduled light did not change.')
+                    # 1.12 (#655): tried again for the schedule's 10 minutes, so the tree lights still come on at sunset.
+                    self.ledger.setdefault('lightRetries', []).append({'entityId': action['entityId'], 'command': action['command'], 'until': until, 'after': logic.retry_after(now)})
+                    _LOGGER.info('Home lights: a scheduled light did not change; trying again when it answers.')
             ran[item['routineId']] = item['day']
         if due:
             # Only schedules Kinekt still has are remembered.
@@ -992,6 +1048,7 @@ class KinektBridge:
                 _LOGGER.warning('Home effects: the schedule or local recovery is unavailable.')
             try:
                 await self.run_routines()
+                await self.retry_lights()
             except (HomeAssistantError, BridgeError, ValueError, KeyError, TypeError):
                 _LOGGER.warning('Home lights: a schedule could not run.')
             try:

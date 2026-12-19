@@ -460,6 +460,15 @@ def code_steps(desired, have, retry, now):
     return steps
 
 
+RETRY_SECONDS = 20
+
+
+def retry_after(now=None):
+    """When an on or off that didn't take is tried again at the soonest (1.12, #655): not at once, while the device is
+    still dropping off."""
+    return ((now or datetime.datetime.now(datetime.timezone.utc)) + datetime.timedelta(seconds=RETRY_SECONDS)).isoformat()
+
+
 def due_commands(commands, done, now):
     """On/off-now requests not done yet and not expired (an old tap never flips a light much later)."""
     return [c for c in commands if c['id'] not in done and _when(c['expiresAt']) > now]
