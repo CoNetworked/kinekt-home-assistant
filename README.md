@@ -89,6 +89,10 @@ folder and restart Home Assistant.
 3. Back in Kinekt, once it says Connected: **Family → Home Assistant → Connection & advanced → Get the list from Home
    Assistant**, then **Choose what to share** by name. Or add a washer, grill, hot tub, lock or TV from its own section.
 
+**1.13:** a schedule's on or off is checked: Home Assistant taking the call isn't enough, the light or plug has to
+really change (a minute later it's tried again). One that still hasn't when the schedule's 10 minutes end is told to
+Kinekt, and the person who made the schedule gets a notice. Someone switching it by hand meanwhile wins.
+
 **1.12:** a light or plug that doesn't change (a Wi-Fi plug off Matter for a minute) is tried again once Home Assistant
 has it back: a tap from Kinekt until it expires, a schedule for its 10 minutes.
 

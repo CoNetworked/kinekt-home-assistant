@@ -46,7 +46,7 @@ def kinekt(mock, config=None, effects=None, status=200, exc=None, wait=None):
         mock.get(f'{API}/v1/home-bridge/wait', status=status, json=wait)
     else:
         mock.get(f'{API}/v1/home-bridge/wait', status=404 if status == 200 else status, json={})
-    for path in ('report', 'catalog', 'effects/report', 'lights/report', 'locks/report', 'locks/codes/report', 'locks/windows/report', 'tvs/report'):
+    for path in ('report', 'catalog', 'effects/report', 'lights/report', 'lights/missed', 'locks/report', 'locks/codes/report', 'locks/windows/report', 'tvs/report'):
         mock.post(f'{API}/v1/home-bridge/{path}', status=status, json={'ok': True})
 
 
@@ -462,6 +462,95 @@ async def test_a_schedule_tries_again_for_its_ten_minutes(hass: HomeAssistant, a
     await bridge.retry_lights(at + datetime.timedelta(minutes=3))
     assert calls == ['turn_on', 'turn_on'] and hass.states.get('switch.tree_plug').state == 'on'
     assert bridge.ledger['lightRetries'] == []
+
+
+async def feeder_plug(hass, aioclient_mock, takes, changes):
+    """Plug 3 runs a cat feeder: off at 4:30 AM. `takes`: Home Assistant accepts the call; `changes`: the plug obeys."""
+    from homeassistant.exceptions import HomeAssistantError
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('switch.feeder_plug', 'on')
+    calls = []
+
+    async def handle(call):
+        calls.append(call.service)
+        if not takes['now']:
+            raise HomeAssistantError('peer-ack-missing')
+        if changes['now']:
+            hass.states.async_set('switch.feeder_plug', 'off')
+    hass.services.async_register('switch', 'turn_off', handle)
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun']}, wait={'etag': 'e1', 'config': {'entityIds': ['sun.sun']}, 'effects': [], 'checkInSeconds': 600})
+    entry = await setup(hass, aioclient_mock)
+    bridge = entry.runtime_data
+    assert await until(lambda: bridge.etag == 'e1')
+    bridge.revoked = True
+    routine = {'id': ROUTINE, 'entityIds': ['switch.feeder_plug'], 'command': 'turn_off', 'at': {'kind': 'time', 'time': '04:30'}, 'days': [1, 2, 3, 4, 5, 6, 7]}
+    await bridge.take_lights(logic.validate_lights(lights(routines=[routine])))
+    return bridge, calls, datetime.datetime(2026, 12, 21, 4, 30, 20, tzinfo=zoneinfo.ZoneInfo('America/Denver'))
+
+
+async def test_a_schedule_that_never_happens_is_told_to_kinekt(hass: HomeAssistant, aioclient_mock):
+    """TK, Dec 21 (#666): "Plug 3 didn't turn off." The plug is off Matter for the schedule's whole 10 minutes: Kinekt
+    hears which schedule, which device and when, once; nothing is tried after."""
+    takes = {'now': False}
+    bridge, calls, at = await feeder_plug(hass, aioclient_mock, takes, {'now': True})
+    await bridge.run_routines(at)
+    hass.states.async_set('switch.feeder_plug', 'unavailable')
+    await bridge.retry_lights(at + datetime.timedelta(minutes=4))
+    assert not sent(aioclient_mock, '/v1/home-bridge/lights/missed'), 'not missed yet'
+    hass.states.async_set('switch.feeder_plug', 'on')
+    await bridge.retry_lights(at + datetime.timedelta(minutes=11))
+    assert sent(aioclient_mock, '/v1/home-bridge/lights/missed') == [{'routineId': ROUTINE, 'entityId': 'switch.feeder_plug', 'command': 'turn_off', 'at': at.isoformat()}]
+    assert bridge.ledger['lightRetries'] == [] and bridge.ledger['lightMisses'] == []
+    tried = len(calls)
+    await bridge.retry_lights(at + datetime.timedelta(minutes=12))
+    assert len(calls) == tried and len(sent(aioclient_mock, '/v1/home-bridge/lights/missed')) == 1
+
+
+async def test_a_schedule_home_assistant_took_but_the_plug_ignored_is_checked(hass: HomeAssistant, aioclient_mock):
+    """Home Assistant says done, the plug stays on: a minute later it's tried again; still on at the end is a miss.
+    The plug obeying the second time is not."""
+    changes = {'now': False}
+    bridge, calls, at = await feeder_plug(hass, aioclient_mock, {'now': True}, changes)
+    await bridge.run_routines(at)
+    assert calls == ['turn_off'] and len(bridge.ledger['lightRetries']) == 1
+    await bridge.retry_lights(at + datetime.timedelta(seconds=30))
+    assert calls == ['turn_off'], 'checked after a minute, not before'
+    await bridge.retry_lights(at + datetime.timedelta(seconds=65))
+    assert calls == ['turn_off', 'turn_off']
+    await bridge.retry_lights(at + datetime.timedelta(minutes=11))
+    assert len(sent(aioclient_mock, '/v1/home-bridge/lights/missed')) == 1
+    # The next day it obeys on the second try: no miss.
+    hass.states.async_set('switch.feeder_plug', 'on')
+    bridge.ledger['routineRuns'] = {}
+    nxt = at + datetime.timedelta(days=1)
+    await bridge.run_routines(nxt)
+    changes['now'] = True
+    await bridge.retry_lights(nxt + datetime.timedelta(seconds=65))
+    assert hass.states.get('switch.feeder_plug').state == 'off' and bridge.ledger['lightRetries'] == []
+    await bridge.retry_lights(nxt + datetime.timedelta(minutes=11))
+    assert len(sent(aioclient_mock, '/v1/home-bridge/lights/missed')) == 1
+
+
+async def test_a_hand_after_the_schedule_wins(hass: HomeAssistant, aioclient_mock):
+    """Home Assistant took the off; before the check someone turns the plug on by hand: left on, no miss."""
+    bridge, calls, at = await feeder_plug(hass, aioclient_mock, {'now': True}, {'now': False})
+    await bridge.run_routines(at)
+    await asyncio.sleep(0.01)
+    hass.states.async_set('switch.feeder_plug', 'off')
+    hass.states.async_set('switch.feeder_plug', 'on')
+    await bridge.retry_lights(at + datetime.timedelta(seconds=65))
+    assert calls == ['turn_off'] and bridge.ledger['lightRetries'] == []
+    await bridge.retry_lights(at + datetime.timedelta(minutes=11))
+    assert not sent(aioclient_mock, '/v1/home-bridge/lights/missed')
+
+
+async def test_a_kinekt_without_misses_drops_them(hass: HomeAssistant, aioclient_mock):
+    """A Kinekt from before 1.13 answers 404: the miss isn't kept for ever."""
+    bridge, calls, at = await feeder_plug(hass, aioclient_mock, {'now': False}, {'now': True})
+    aioclient_mock.post(f'{API}/v1/home-bridge/lights/missed', status=404, json={})
+    await bridge.run_routines(at)
+    await bridge.retry_lights(at + datetime.timedelta(minutes=11))
+    assert bridge.ledger['lightMisses'] == []
 
 
 async def test_a_schedule_runs_once_at_its_time_and_a_trip_wins(hass: HomeAssistant, aioclient_mock):

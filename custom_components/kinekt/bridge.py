@@ -379,6 +379,10 @@ class KinektBridge:
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
             status = None
+            if item.get('routineId'):
+                if await self.retry_scheduled(item, now, until, after):
+                    kept.append(item)
+                continue
             if until <= now:
                 status = 'failed'
                 _LOGGER.warning('Home lights: %s did not change; it did not answer in time.', item['entityId'])
@@ -398,6 +402,54 @@ class KinektBridge:
         self.ledger['lightRetries'] = kept
         await self.save()
         await self.flush_light_reports()
+        await self.flush_light_misses()
+
+    def light_is(self, action):
+        state = self.hass.states.get(action['entityId'])
+        return state is not None and state.state == logic.wanted_state(action['command'])
+
+    async def retry_scheduled(self, item, now, until, after):
+        """1.13 (#666): a schedule's on or off until the device really is on or off. True: keep trying. After a call Home
+        Assistant took, a change since to something else is someone's hand, and wins (after a call that failed, a change
+        is just the device coming back). Still not changed when the schedule's 10 minutes end: a miss, told to Kinekt,
+        whose maker hears about it."""
+        action = {'entityId': item['entityId'], 'command': item['command']}
+        state = self.hass.states.get(item['entityId'])
+        if self.light_is(action):
+            return False
+        called = logic._when(item.get('calledAt') or item['at'])
+        if item.get('took') and state is not None and state.state not in ('unavailable', 'unknown') and state.last_changed > called:
+            _LOGGER.info('Home lights: %s was changed by hand after its schedule; left as it is.', item['entityId'])
+            return False
+        if until <= now:
+            _LOGGER.warning('Home lights: %s did not %s on schedule; it did not answer in time.', item['entityId'], 'turn on' if item['command'] == 'turn_on' else 'turn off')
+            self.ledger.setdefault('lightMisses', []).append({'routineId': item['routineId'], 'entityId': item['entityId'], 'command': item['command'], 'at': item['at']})
+            return False
+        if now >= after and state is not None and state.state not in ('unavailable', 'unknown'):
+            try:
+                item['calledAt'], item['took'] = logic.now_iso(), False
+                await self.call_service(action)
+                if self.light_is(action):
+                    _LOGGER.info('Home lights: %s changed on a second try.', item['entityId'])
+                    return False
+                item['took'] = True
+            except (HomeAssistantError, BridgeError):
+                pass
+            item['after'] = logic.retry_after(now)
+        return True
+
+    async def flush_light_misses(self):
+        """1.13 (#666). A Kinekt from before 1.13 answers 404: the miss is dropped, not kept for ever."""
+        for miss in list(self.ledger.get('lightMisses') or []):
+            try:
+                await self.request('/v1/home-bridge/lights/missed', miss)
+            except KinektHTTPError as error:
+                if error.status not in (400, 404):
+                    break
+            except (KinektAuthError, KinektUnreachable, BridgeError):
+                break
+            self.ledger['lightMisses'].remove(miss)
+            await self.save()
 
     async def flush_light_reports(self):
         for report in list(self.ledger.get('lightReports') or []):
@@ -701,15 +753,23 @@ class KinektBridge:
             return
         ran = dict(self.ledger.get('routineRuns') or {})
         due = logic.due_routines(routines, ran, now or datetime.datetime.now(datetime.timezone.utc), kept.get('timezone'), self.sun, logic.held_devices(self.ledger))
-        until = ((now or datetime.datetime.now(datetime.timezone.utc)) + datetime.timedelta(minutes=logic.GRACE_MINUTES)).isoformat()
+        moment = now or datetime.datetime.now(datetime.timezone.utc)
+        until = (moment + datetime.timedelta(minutes=logic.GRACE_MINUTES)).isoformat()
         for item in due:
             for action in item['actions']:
                 self.drop_light_retries(action['entityId'])
+                # 1.13 (#666): which schedule and when, so one that never happens can be told to its maker.
+                retry = {'entityId': action['entityId'], 'command': action['command'], 'until': until, 'routineId': item['routineId'], 'at': moment.isoformat()}
                 try:
                     await self.call_service(action)
+                    if not self.light_is(action):
+                        # Home Assistant took it, but the device hasn't changed (yet): checked again in a minute.
+                        retry.update(after=(moment + datetime.timedelta(seconds=logic.CHECK_SECONDS)).isoformat(), calledAt=logic.now_iso(), took=True)
+                        self.ledger.setdefault('lightRetries', []).append(retry)
                 except (HomeAssistantError, BridgeError):
                     # 1.12 (#655): tried again for the schedule's 10 minutes, so the tree lights still come on at sunset.
-                    self.ledger.setdefault('lightRetries', []).append({'entityId': action['entityId'], 'command': action['command'], 'until': until, 'after': logic.retry_after(now)})
+                    retry.update(after=logic.retry_after(now), calledAt=logic.now_iso())
+                    self.ledger.setdefault('lightRetries', []).append(retry)
                     _LOGGER.info('Home lights: a scheduled light did not change; trying again when it answers.')
             ran[item['routineId']] = item['day']
         if due:

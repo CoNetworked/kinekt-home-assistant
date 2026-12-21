@@ -461,6 +461,13 @@ def code_steps(desired, have, retry, now):
 
 
 RETRY_SECONDS = 20
+# 1.13 (#666): a schedule's on or off Home Assistant took is checked this long after: did the device really change?
+CHECK_SECONDS = 60
+
+
+def wanted_state(command):
+    """The state an on or off leaves a light or switch in."""
+    return 'on' if command == 'turn_on' else 'off'
 
 
 def retry_after(now=None):
