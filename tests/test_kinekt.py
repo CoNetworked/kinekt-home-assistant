@@ -371,7 +371,7 @@ async def test_a_light_turned_off_now_from_kinekt(hass: HomeAssistant, aioclient
     assert hass.states.get('light.porch').state == 'off'
     assert await until(lambda: sent(aioclient_mock, '/v1/home-bridge/lights/report'))
     assert sent(aioclient_mock, '/v1/home-bridge/lights/report')[0] == {'commandId': COMMAND, 'status': 'done'}
-    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection']
+    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras']
     # The same request again (Kinekt hasn't heard yet): it doesn't run twice.
     await bridge.take_lights(logic.validate_lights(lights([off])))
     assert calls == ['turn_off']
@@ -643,7 +643,7 @@ async def test_a_kinekt_restarting_is_not_an_older_kinekt(hass: HomeAssistant, a
     assert await until(lambda: not bridge.legacy and bridge.unwatch is not None, seconds=5)
     await bridge.check_in(fetch=False)
     reports = sent(aioclient_mock, '/v1/home-bridge/report')
-    assert reports and reports[-1].get('features') == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection']
+    assert reports and reports[-1].get('features') == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras']
 
 
 
@@ -680,7 +680,7 @@ async def test_kinekt_cannot_move_a_lock_until_the_family_allows_it(hass: HomeAs
     assert hass.states.get('lock.garage_door').state == 'locked'
     assert sent(aioclient_mock, '/v1/home-bridge/locks/report')[0] == {'commandId': LOCK_COMMAND, 'status': 'failed'}
     report = sent(aioclient_mock, '/v1/home-bridge/report')[0]
-    assert report['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection']
+    assert report['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras']
     # The lock's state is shared like any reading (only its state, no attributes).
     assert {'entityId': 'lock.garage_door', 'state': 'locked', 'unit': None} in report['states']
 
@@ -701,7 +701,7 @@ async def test_with_the_option_on_kinekt_locks_and_unlocks_once(hass: HomeAssist
     assert result['type'] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     assert entry.options[CONF_ALLOW_LOCKS] is True and bridge.allow_locks is True
-    assert await until(lambda: any(r.get('features') == ['lights', 'locks', 'lock-timers', 'unlock-windows', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection'] for r in sent(aioclient_mock, '/v1/home-bridge/report')))
+    assert await until(lambda: any(r.get('features') == ['lights', 'locks', 'lock-timers', 'unlock-windows', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras'] for r in sent(aioclient_mock, '/v1/home-bridge/report')))
 
     unlock = {'id': LOCK_COMMAND, 'entityId': 'lock.garage_door', 'command': 'unlock', 'expiresAt': iso(datetime.timedelta(minutes=2))}
     await bridge.run_lock_commands(logic.validate_locks({'commands': [unlock]})['commands'])
@@ -1489,3 +1489,33 @@ def test_reconnects_only_shared_sensors_and_well_formed():
         except Refused:
             continue
         raise AssertionError(f'took {bad}')
+
+
+async def test_cameras_report_whether_they_answer_and_their_battery(hass: HomeAssistant, aioclient_mock):
+    """1.14 (#669): each motion camera's switch is reported, reachable or not and since when, with the battery on its
+    own device (a camera that died with its battery stays offline until charged by hand)."""
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    devices, entities = dr.async_get(hass), er.async_get(hass)
+    owner = MockConfigEntry(domain='ring', unique_id='ring-account')
+    owner.add_to_hass(hass)
+    for unique, name in (('cam-new', 'backyard_2'), ('cam-old', 'backyard')):
+        device = devices.async_get_or_create(config_entry_id=owner.entry_id, identifiers={('ring', unique)})
+        entities.async_get_or_create('switch', 'ring', unique + '-motion', suggested_object_id=f'{name}_motion_detection', device_id=device.id, config_entry=owner)
+        entities.async_get_or_create('sensor', 'ring', unique + '-battery', suggested_object_id=f'{name}_battery', device_id=device.id, config_entry=owner)
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('switch.backyard_2_motion_detection', 'on', {'friendly_name': 'Backyard Motion detection'})
+    hass.states.async_set('sensor.backyard_2_battery', '18', {'device_class': 'battery', 'unit_of_measurement': '%'})
+    hass.states.async_set('switch.backyard_motion_detection', 'unavailable', {'friendly_name': 'Backyard Motion detection'})
+    hass.states.async_set('sensor.backyard_battery', 'unavailable', {'device_class': 'battery'})
+    hass.states.async_set('switch.porch_light', 'on')
+    kinekt(aioclient_mock)
+    await setup(hass, aioclient_mock)
+    [report] = sent(aioclient_mock, '/v1/home-bridge/report')
+    assert 'cameras' in report['features']
+    cameras = report['cameras']
+    assert [c['entityId'] for c in cameras] == ['switch.backyard_2_motion_detection', 'switch.backyard_motion_detection']
+    assert cameras[0]['available'] is True and cameras[0]['battery'] == 18 and cameras[0]['name'] == 'Backyard Motion detection'
+    assert cameras[1]['available'] is False and cameras[1]['battery'] is None
+    assert all(datetime.datetime.fromisoformat(c['since']).tzinfo for c in cameras)
+    # Nothing but the camera's state and battery: no shared readings beyond what the family picked.
+    assert 'porch' not in json.dumps(cameras)

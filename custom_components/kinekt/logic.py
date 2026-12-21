@@ -31,6 +31,21 @@ def valid_entity(entity):
     return isinstance(entity, str) and len(entity) <= 160 and bool(ENTITY.fullmatch(entity))
 
 
+MOTION_SWITCH = re.compile(r'^switch\.[a-z0-9_]*motion_detection(_\d+)?$')
+
+
+def camera_health(entity_id, name, state, since, battery):
+    """1.14 (#669): one motion camera's switch for Kinekt: reachable or not, since when, and its battery (0-100 or None)."""
+    level = None
+    if battery is not None:
+        try:
+            level = max(0, min(100, round(float(battery))))
+        except (TypeError, ValueError):
+            level = None
+    return {'entityId': entity_id, 'name': (name or entity_id.split('.', 1)[1].replace('_', ' ')).strip()[:120] or entity_id,
+            'available': state not in ('unavailable', 'unknown'), 'since': since, 'battery': level}
+
+
 def shareable(entity):
     """Only the kinds of reading the device list offers ever leave Home Assistant, whatever Kinekt asks for
     (no people, locations or anything else)."""

@@ -184,9 +184,11 @@ class KinektBridge:
             # 1.7: TVs (Remote Mode, ▶ Watch, bedtimes), and what each shared TV or streaming box is doing.
             # 1.10: reconnecting a washer or dryer whose readings have stopped (#543).
             # 1.11: an empty selection is fine (#579), so Kinekt lets the owner share nothing.
-            report['features'] = (['lights', 'locks', 'lock-timers', 'unlock-windows'] if self.allow_locks else ['lights']) + ['tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection']
+            report['features'] = (['lights', 'locks', 'lock-timers', 'unlock-windows'] if self.allow_locks else ['lights']) + ['tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras']
             report['codeLocks'] = [e for e in selected if self.code_driver(e)]
             report['media'] = self.media(selected)
+            # 1.14 (#669): each motion camera's health, so Kinekt can tell the owners one is offline or low on battery.
+            report['cameras'] = self.cameras()
         await self.send('/v1/home-bridge/report', report)
         return status
 
@@ -795,6 +797,26 @@ class KinektBridge:
             if other.domain == 'remote':
                 return other.entity_id, other.platform
         return None, None
+
+    def cameras(self):
+        """Every motion camera's switch (the ones Mute cameras uses), and the battery on the same device, if any."""
+        registry = er.async_get(self.hass)
+        out = []
+        for current in self.hass.states.async_all('switch'):
+            if not logic.MOTION_SWITCH.match(current.entity_id):
+                continue
+            battery = None
+            entry = registry.async_get(current.entity_id)
+            if entry and entry.device_id:
+                for other in er.async_entries_for_device(registry, entry.device_id):
+                    reading = self.hass.states.get(other.entity_id) if other.domain == 'sensor' else None
+                    if reading and reading.attributes.get('device_class') == 'battery' and reading.state not in ('unavailable', 'unknown'):
+                        battery = reading.state
+                        break
+            out.append(logic.camera_health(current.entity_id, current.attributes.get('friendly_name'), current.state,
+                                           current.last_changed.isoformat(), battery))
+        out.sort(key=lambda item: item['entityId'])
+        return out[:30]
 
     def media(self, selected):
         """What each shared TV or streaming box is doing: the app on now, the apps it can open, whether it searches."""

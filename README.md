@@ -89,6 +89,10 @@ folder and restart Home Assistant.
 3. Back in Kinekt, once it says Connected: **Family → Home Assistant → Connection & advanced → Get the list from Home
    Assistant**, then **Choose what to share** by name. Or add a washer, grill, hot tub, lock or TV from its own section.
 
+**1.14:** each motion camera tells Kinekt whether Home Assistant can reach it, and its battery if it has one. A
+camera offline for an hour, or down to 20%, tells the family's owners, and Family → Home Assistant → Cameras shows
+it ("offline for 10 days", "🔋 18%").
+
 **1.13:** a schedule's on or off is checked: Home Assistant taking the call isn't enough, the light or plug has to
 really change (a minute later it's tried again). One that still hasn't when the schedule's 10 minutes end is told to
 Kinekt, and the person who made the schedule gets a notice. Someone switching it by hand meanwhile wins.
