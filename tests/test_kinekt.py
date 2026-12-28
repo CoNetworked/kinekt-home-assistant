@@ -371,7 +371,7 @@ async def test_a_light_turned_off_now_from_kinekt(hass: HomeAssistant, aioclient
     assert hass.states.get('light.porch').state == 'off'
     assert await until(lambda: sent(aioclient_mock, '/v1/home-bridge/lights/report'))
     assert sent(aioclient_mock, '/v1/home-bridge/lights/report')[0] == {'commandId': COMMAND, 'status': 'done'}
-    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras']
+    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off']
     # The same request again (Kinekt hasn't heard yet): it doesn't run twice.
     await bridge.take_lights(logic.validate_lights(lights([off])))
     assert calls == ['turn_off']
@@ -610,7 +610,8 @@ def test_kinekt_light_settings_are_checked():
     good = lights([{'id': COMMAND, 'entityId': 'light.porch', 'command': 'turn_on', 'expiresAt': iso(datetime.timedelta(minutes=2))}],
                   [{'id': ROUTINE, 'entityIds': ['switch.coffee'], 'command': 'turn_off', 'at': {'kind': 'sunrise', 'offsetMinutes': -30}, 'days': [1]}])
     assert logic.validate_lights(good)['routines'][0]['at'] == {'kind': 'sunrise', 'offsetMinutes': -30}
-    assert logic.validate_lights(None) == {'timezone': None, 'commands': [], 'routines': []}
+    assert logic.validate_lights(None) == {'timezone': None, 'commands': [], 'routines': [], 'autoOffs': []}
+    assert logic.validate_lights(good)['autoOffs'] == [], 'a Kinekt before auto-off'
     for bad in (
         lights([{'id': COMMAND, 'entityId': 'lock.front_door', 'command': 'turn_off', 'expiresAt': iso(datetime.timedelta(minutes=2))}]),
         lights(routines=[{'id': ROUTINE, 'entityIds': ['light.porch'], 'command': 'toggle', 'at': {'kind': 'time', 'time': '20:30'}, 'days': [1]}]),
@@ -623,6 +624,141 @@ def test_kinekt_light_settings_are_checked():
         except logic.BridgeError:
             continue
         raise AssertionError(f'accepted {bad}')
+
+
+# 1.15: lights that turn themselves off (#761; TK, Dec 27: "if the garage light is on for more than 15 minutes after 10 pm").
+AUTO_OFF = '7d2b8f3c-0000-4000-8000-0000000000f1'
+DENVER = zoneinfo.ZoneInfo('America/Denver')
+
+
+def auto_off(**changes):
+    return {'id': AUTO_OFF, 'entityIds': ['light.garage'], 'minutes': 15, 'window': {'from': '22:00', 'until': '05:00', 'days': [1, 2, 3, 4, 5, 6, 7]},
+            'holdUntil': None, 'countsFrom': '2026-12-01T00:00:00.000Z', **changes}
+
+
+def goes_off(rule, on_since, now, state='on', held=()):
+    """When the garage light goes off, in Denver ("22:15"), or None: stays on."""
+    rules = logic.validate_lights({**lights(), 'autoOffs': [rule]})['autoOffs']
+    out = logic.auto_offs(rules, {'light.garage': (state, on_since)}, now, 'America/Denver', set(held))
+    return out[0]['offAt'].astimezone(DENVER).strftime('%H:%M') if out else None
+
+
+def test_when_a_light_left_on_goes_off():
+    def at(hour, minute=0, day=28):
+        return datetime.datetime(2026, 12, day, hour, minute, tzinfo=DENVER).astimezone(datetime.timezone.utc)
+    rule = auto_off()
+    assert goes_off(rule, at(18), at(21, 59)) is None, 'before the hours, it stays on'
+    assert goes_off(rule, at(18), at(22)) == '22:15', 'on since 6 PM: 15 minutes from 10 PM'
+    assert goes_off(rule, at(23, 30), at(23, 31)) == '23:45', 'turned on at 11:30'
+    assert goes_off(rule, at(1, 10, 29), at(1, 11, 29)) == '01:25', 'after midnight, still last night'
+    assert goes_off(rule, at(18), at(22), state='off') is None and goes_off(rule, at(18), at(22), state='unavailable') is None
+    assert goes_off(rule, at(18), at(22), held=['light.garage']) is None, 'a trip holds it'
+    assert goes_off(rule, at(4, 50, 29), at(4, 51, 29)) is None, 'the hours end first'
+    # Made at 11 PM with the light on since 6: its 15 minutes start then, not off at once.
+    assert goes_off(auto_off(countsFrom=at(23).isoformat()), at(18), at(23, 1)) == '23:15'
+    # Keep on tonight: until 5 AM, so not tonight; tomorrow night as before.
+    kept = auto_off(holdUntil=at(5, 0, 29).isoformat())
+    assert goes_off(kept, at(18), at(22, 5)) is None and goes_off(kept, at(18, 0, 29), at(22, 5, 29)) == '22:15'
+    # Monday nights only (Dec 28 is a Monday): 1 AM Tuesday is Monday night, 11 PM Tuesday isn't.
+    monday = auto_off(window={'from': '22:00', 'until': '05:00', 'days': [1]})
+    assert goes_off(monday, at(18), at(1, 0, 29)) == '22:15' and goes_off(monday, at(18), at(23, 0, 29)) is None
+    # Any time: from when it came on; kept on for 3 hours, off when they end.
+    always = auto_off(window=None, minutes=120)
+    assert goes_off(always, at(9), at(9, 30)) == '11:00'
+    assert goes_off({**always, 'holdUntil': at(13, 50).isoformat()}, at(9), at(10, 50)) == '13:50'
+    # The night the clocks go back (Nov 1, 2026): 15 real minutes, in the hour that comes twice.
+    fall = datetime.datetime(2026, 11, 1, 7, 50, tzinfo=datetime.timezone.utc)
+    rules = logic.validate_lights({**lights(), 'autoOffs': [auto_off(countsFrom='2026-10-01T00:00:00Z')]})['autoOffs']
+    assert logic.auto_offs(rules, {'light.garage': ('on', fall)}, fall, 'America/Denver', set())[0]['offAt'] == fall + datetime.timedelta(minutes=15)
+    # Two rules for one light: the earlier.
+    both = logic.validate_lights({**lights(), 'autoOffs': [auto_off(minutes=60), auto_off(id=ROUTINE)]})['autoOffs']
+    assert [o['autoOffId'] for o in logic.auto_offs(both, {'light.garage': ('on', at(18))}, at(22), 'America/Denver', set())] == [ROUTINE]
+
+
+def test_auto_off_settings_are_checked():
+    for bad in (auto_off(entityIds=['lock.garage']), auto_off(entityIds=[]), auto_off(minutes=1), auto_off(minutes='15'), auto_off(minutes=True), auto_off(id='x'), auto_off(countsFrom=None),
+                auto_off(countsFrom='soon'), auto_off(holdUntil='later'), auto_off(window='night'), auto_off(window={'from': '22:00', 'until': '22:00', 'days': [1]}),
+                auto_off(window={'from': '22:00', 'until': '5', 'days': [1]}), auto_off(window={'from': '22:00', 'until': '05:00', 'days': [0]})):
+        try:
+            logic.validate_lights({**lights(), 'autoOffs': [bad]})
+        except logic.BridgeError:
+            continue
+        raise AssertionError(f'accepted {bad}')
+
+
+async def garage(hass, aioclient_mock, changes):
+    """The garage light, on now, with an any-time 15-minute rule. `changes['now']`: whether it obeys."""
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('light.garage', 'on')
+    calls = []
+
+    async def handle(call):
+        calls.append(call.service)
+        if changes['now']:
+            hass.states.async_set('light.garage', 'on' if call.service == 'turn_on' else 'off')
+    hass.services.async_register('light', 'turn_off', handle)
+    kinekt(aioclient_mock, config={'entityIds': ['sun.sun']}, wait={'etag': 'e1', 'config': {'entityIds': ['sun.sun']}, 'effects': [], 'checkInSeconds': 600})
+    entry = await setup(hass, aioclient_mock)
+    for path in ('auto-off', 'missed'):
+        aioclient_mock.post(f'{API}/v1/home-bridge/lights/{path}', json={'ok': True})
+    bridge = entry.runtime_data
+    assert await until(lambda: bridge.etag == 'e1')
+    bridge.revoked = True
+    await bridge.take_lights(logic.validate_lights({**lights(), 'autoOffs': [auto_off(window=None)]}))
+    return bridge, calls, hass.states.get('light.garage').last_changed
+
+
+async def test_a_light_left_on_turns_itself_off(hass: HomeAssistant, aioclient_mock):
+    """Kinekt hears once, 5 minutes before; it goes off at its time; on again by hand starts its minutes over."""
+    minute = datetime.timedelta(minutes=1)
+    bridge, calls, on = await garage(hass, aioclient_mock, {'now': True})
+    await bridge.run_auto_offs(on + 9 * minute)
+    assert calls == [] and not bridge.ledger.get('autoOffReports')
+    await bridge.run_auto_offs(on + 10 * minute)
+    await bridge.run_auto_offs(on + 11 * minute)
+    assert calls == [] and [r['offAt'] for r in bridge.ledger['autoOffReports']] == [(on + 15 * minute).isoformat()]
+    await bridge.flush_auto_off_reports()
+    assert sent(aioclient_mock, '/v1/home-bridge/lights/auto-off') == [{'autoOffId': AUTO_OFF, 'entityId': 'light.garage', 'offAt': (on + 15 * minute).isoformat()}]
+    assert bridge.ledger['autoOffReports'] == []
+    await bridge.run_auto_offs(on + 15 * minute)
+    assert calls == ['turn_off'] and hass.states.get('light.garage').state == 'off'
+    await bridge.run_auto_offs(on + 16 * minute)
+    assert calls == ['turn_off'] and bridge.ledger['autoOff'] == {}
+    # On again by hand: 15 minutes from then, not off at once.
+    hass.states.async_set('light.garage', 'on')
+    again = hass.states.get('light.garage').last_changed
+    await bridge.run_auto_offs(again + 14 * minute)
+    assert calls == ['turn_off']
+    await bridge.run_auto_offs(again + 15 * minute)
+    assert calls == ['turn_off', 'turn_off']
+
+
+async def test_a_light_that_wont_go_off_is_tried_for_ten_minutes_then_told(hass: HomeAssistant, aioclient_mock):
+    minute = datetime.timedelta(minutes=1)
+    bridge, calls, on = await garage(hass, aioclient_mock, {'now': False})
+    off = on + 15 * minute
+    await bridge.run_auto_offs(off)
+    await bridge.run_auto_offs(off + minute / 2)
+    assert len(calls) == 1, 'a minute between tries'
+    for i in range(1, 14):
+        await bridge.run_auto_offs(off + i * minute)
+    assert len(calls) == 10 and bridge.ledger['autoOff']['light.garage']['gaveUp']
+    await bridge.flush_light_misses()
+    assert sent(aioclient_mock, '/v1/home-bridge/lights/missed') == [{'autoOffId': AUTO_OFF, 'entityId': 'light.garage', 'command': 'turn_off', 'at': off.isoformat()}]
+
+
+async def test_auto_off_runs_on_the_half_minute_check_with_no_connection(hass: HomeAssistant, aioclient_mock):
+    """The 30-second check runs it from what's saved; a report for a time gone by, or for an older Kinekt, is dropped."""
+    bridge, calls, on = await garage(hass, aioclient_mock, {'now': True})
+    old = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=20)).isoformat()
+    bridge.ledger['lights']['autoOffs'][0]['minutes'] = 0  # due now
+    bridge.ledger['autoOffReports'] = [{'autoOffId': AUTO_OFF, 'entityId': 'light.garage', 'offAt': old}]
+    bridge.revoked, bridge.status = False, 'unreachable'
+    await bridge.local_tick()
+    assert calls == ['turn_off'] and len(bridge.ledger['autoOffReports']) == 1, 'nothing sent while Kinekt is away'
+    await bridge.flush_auto_off_reports()
+    assert bridge.ledger['autoOffReports'] == [] and not sent(aioclient_mock, '/v1/home-bridge/lights/auto-off')
+    bridge.revoked = True
 
 
 async def test_a_kinekt_restarting_is_not_an_older_kinekt(hass: HomeAssistant, aioclient_mock, monkeypatch):
@@ -643,7 +779,7 @@ async def test_a_kinekt_restarting_is_not_an_older_kinekt(hass: HomeAssistant, a
     assert await until(lambda: not bridge.legacy and bridge.unwatch is not None, seconds=5)
     await bridge.check_in(fetch=False)
     reports = sent(aioclient_mock, '/v1/home-bridge/report')
-    assert reports and reports[-1].get('features') == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras']
+    assert reports and reports[-1].get('features') == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off']
 
 
 
@@ -680,7 +816,7 @@ async def test_kinekt_cannot_move_a_lock_until_the_family_allows_it(hass: HomeAs
     assert hass.states.get('lock.garage_door').state == 'locked'
     assert sent(aioclient_mock, '/v1/home-bridge/locks/report')[0] == {'commandId': LOCK_COMMAND, 'status': 'failed'}
     report = sent(aioclient_mock, '/v1/home-bridge/report')[0]
-    assert report['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras']
+    assert report['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off']
     # The lock's state is shared like any reading (only its state, no attributes).
     assert {'entityId': 'lock.garage_door', 'state': 'locked', 'unit': None} in report['states']
 
@@ -701,7 +837,7 @@ async def test_with_the_option_on_kinekt_locks_and_unlocks_once(hass: HomeAssist
     assert result['type'] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     assert entry.options[CONF_ALLOW_LOCKS] is True and bridge.allow_locks is True
-    assert await until(lambda: any(r.get('features') == ['lights', 'locks', 'lock-timers', 'unlock-windows', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras'] for r in sent(aioclient_mock, '/v1/home-bridge/report')))
+    assert await until(lambda: any(r.get('features') == ['lights', 'locks', 'lock-timers', 'unlock-windows', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off'] for r in sent(aioclient_mock, '/v1/home-bridge/report')))
 
     unlock = {'id': LOCK_COMMAND, 'entityId': 'lock.garage_door', 'command': 'unlock', 'expiresAt': iso(datetime.timedelta(minutes=2))}
     await bridge.run_lock_commands(logic.validate_locks({'commands': [unlock]})['commands'])

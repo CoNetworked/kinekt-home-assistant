@@ -102,7 +102,7 @@ class KinektBridge:
         self.legacy = False
         self.recovering = False
         # 1.3: lights from Kinekt (on/off now, and schedules kept in the ledger so they run with no connection).
-        self.lights = {'timezone': None, 'commands': [], 'routines': []}
+        self.lights = {'timezone': None, 'commands': [], 'routines': [], 'autoOffs': []}
         # 1.4: locks from Kinekt, only when the family turned on "Let Kinekt lock and unlock" (the options).
         self.allow_locks = False
         # 1.5: the code slots the family gives Kinekt on Z-Wave and Zigbee locks (the options); none, no codes there.
@@ -184,7 +184,8 @@ class KinektBridge:
             # 1.7: TVs (Remote Mode, ▶ Watch, bedtimes), and what each shared TV or streaming box is doing.
             # 1.10: reconnecting a washer or dryer whose readings have stopped (#543).
             # 1.11: an empty selection is fine (#579), so Kinekt lets the owner share nothing.
-            report['features'] = (['lights', 'locks', 'lock-timers', 'unlock-windows'] if self.allow_locks else ['lights']) + ['tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras']
+            # 1.15: lights that turn themselves off (#761).
+            report['features'] = (['lights', 'locks', 'lock-timers', 'unlock-windows'] if self.allow_locks else ['lights']) + ['tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off']
             report['codeLocks'] = [e for e in selected if self.code_driver(e)]
             report['media'] = self.media(selected)
             # 1.14 (#669): each motion camera's health, so Kinekt can tell the owners one is offline or low on battery.
@@ -331,10 +332,11 @@ class KinektBridge:
         """Kinekt's lights: keep the schedules (they run from the ledger, connection or not), then run what's asked now."""
         self.lights = lights
         if lights['timezone']:
-            self.ledger['lights'] = {'timezone': lights['timezone'], 'routines': lights['routines']}
+            self.ledger['lights'] = {'timezone': lights['timezone'], 'routines': lights['routines'], 'autoOffs': lights['autoOffs']}
             await self.save()
         await self.run_commands(lights['commands'])
         await self.run_routines()
+        await self.run_auto_offs()
 
     async def run_commands(self, commands):
         """On or off now. Each request runs once; how it went goes back to Kinekt (and retries if that fails). One that
@@ -781,6 +783,66 @@ class KinektBridge:
             await self.save()
             _LOGGER.info('Home lights: %s schedule(s) ran.', len(due))
 
+    async def run_auto_offs(self, now=None):
+        """1.15 (#761): a light on for its rule's minutes goes off, from the ledger (connection or not), every 30 seconds.
+        Kinekt hears 5 minutes before. One that doesn't go off is tried again each minute for 10 minutes, then its maker
+        is told. Turned off and on by hand, it counts again: its time is a new one."""
+        kept = self.ledger.get('lights') or {}
+        rules = kept.get('autoOffs') or []
+        before = self.ledger.get('autoOff') or {}
+        if not rules and not before:
+            return
+        now = now or datetime.datetime.now(datetime.timezone.utc)
+        states = {}
+        for entity in {e for rule in rules for e in rule['entityIds']}:
+            current = self.hass.states.get(entity)
+            if current is not None:
+                states[entity] = (current.state, current.last_changed)
+        after, turned = {}, 0
+        for item in logic.auto_offs(rules, states, now, kept.get('timezone'), logic.held_devices(self.ledger)):
+            entity, off_at = item['entityId'], item['offAt'].isoformat()
+            known = before.get(entity) or {}
+            known = dict(known) if known.get('offAt') == off_at and known.get('autoOffId') == item['autoOffId'] else {'autoOffId': item['autoOffId'], 'offAt': off_at}
+            after[entity] = known
+            if now < item['offAt']:
+                if not known.get('said') and item['offAt'] - now <= datetime.timedelta(minutes=logic.AUTO_OFF_SOON_MINUTES):
+                    known['said'] = True
+                    self.ledger.setdefault('autoOffReports', []).append({'autoOffId': item['autoOffId'], 'entityId': entity, 'offAt': off_at})
+                continue
+            if known.get('gaveUp') or known.get('triedAt') and now - logic._when(known['triedAt']) < datetime.timedelta(seconds=logic.CHECK_SECONDS):
+                continue
+            known.setdefault('firstAt', now.isoformat())
+            if now - logic._when(known['firstAt']) >= datetime.timedelta(minutes=logic.GRACE_MINUTES):
+                known['gaveUp'] = True
+                _LOGGER.warning('Home lights: %s did not turn off by itself; it did not answer in time.', entity)
+                self.ledger.setdefault('lightMisses', []).append({'autoOffId': item['autoOffId'], 'entityId': entity, 'command': 'turn_off', 'at': off_at})
+                continue
+            known['triedAt'] = now.isoformat()
+            try:
+                await self.call_service({'entityId': entity, 'command': 'turn_off'})
+                turned += 1
+            except (HomeAssistantError, BridgeError):
+                _LOGGER.info('Home lights: %s did not turn off by itself; trying again in a minute.', entity)
+        if after != before:
+            self.ledger['autoOff'] = after
+            await self.save()
+        if turned:
+            _LOGGER.info('Home lights: %s turned off after being left on.', turned)
+
+    async def flush_auto_off_reports(self):
+        """"Goes off at 10:15 PM" for Kinekt. One whose time has passed, or a Kinekt that doesn't want it, is dropped."""
+        for report in list(self.ledger.get('autoOffReports') or []):
+            if logic._when(report['offAt']) > datetime.datetime.now(datetime.timezone.utc):
+                try:
+                    await self.request('/v1/home-bridge/lights/auto-off', report)
+                except KinektHTTPError as error:
+                    if error.status not in (400, 404):
+                        break
+                except (KinektAuthError, KinektUnreachable, BridgeError):
+                    break
+            self.ledger['autoOffReports'].remove(report)
+            await self.save()
+
     # 1.7 (#436): TVs.
     def platform_of(self, entity):
         entry = er.async_get(self.hass).async_get(entity)
@@ -1133,6 +1195,15 @@ class KinektBridge:
                 await self.retry_lights()
             except (HomeAssistantError, BridgeError, ValueError, KeyError, TypeError):
                 _LOGGER.warning('Home lights: a schedule could not run.')
+            try:
+                # 1.15 (#761): lights left on too long; what Kinekt should hear goes when it can be reached.
+                await self.run_auto_offs()
+                if self.ledger.get('autoOffReports') and self.status != 'unreachable':
+                    await self.flush_auto_off_reports()
+                if self.ledger.get('lightMisses') and self.status != 'unreachable':
+                    await self.flush_light_misses()
+            except (HomeAssistantError, BridgeError, ValueError, KeyError, TypeError):
+                _LOGGER.warning('Home lights: a light left on could not be checked.')
             try:
                 # 1.5: lock timers and door codes starting or ending, from the ledger; what happened goes to Kinekt
                 # when it can be reached.

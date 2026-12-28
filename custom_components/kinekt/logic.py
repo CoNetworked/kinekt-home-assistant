@@ -205,7 +205,7 @@ def _when(value):
 def validate_lights(payload):
     """What Kinekt says to do with lights. None (a Kinekt before lights): nothing to do."""
     if payload is None:
-        return {'timezone': None, 'commands': [], 'routines': []}
+        return {'timezone': None, 'commands': [], 'routines': [], 'autoOffs': []}
     error = BridgeError('Kinekt returned invalid light settings.')
     if not isinstance(payload, dict):
         raise error
@@ -246,7 +246,84 @@ def validate_lights(payload):
         else:
             raise error
         clean_routines.append({'id': item['id'], 'entityIds': list(entities), 'command': item['command'], 'at': clean_at, 'days': sorted(days)})
-    return {'timezone': zone, 'commands': clean_commands, 'routines': clean_routines}
+    # 1.15 (#761): lights off after some minutes on. A Kinekt before it doesn't send any.
+    auto_offs = payload.get('autoOffs', [])
+    if not isinstance(auto_offs, list) or len(auto_offs) > MAX_AUTO_OFFS:
+        raise error
+    clean_offs = []
+    for item in auto_offs:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']):
+            raise error
+        entities, minutes, window, hold = item.get('entityIds'), item.get('minutes'), item.get('window'), item.get('holdUntil')
+        if not isinstance(entities, list) or not 1 <= len(entities) <= 8 or len(set(entities)) != len(entities) or any(not valid_action({'entityId': e, 'command': 'turn_off'}) for e in entities):
+            raise error
+        if type(minutes) is not int or not 5 <= minutes <= 720:
+            raise error
+        if window is not None:
+            days = window.get('days') if isinstance(window, dict) else None
+            if not isinstance(days, list) or not 1 <= len(days) <= 7 or len(set(days)) != len(days) or any(type(d) is not int or not 1 <= d <= 7 for d in days):
+                raise error
+            if any(not isinstance(window.get(key), str) or not CLOCK.fullmatch(window[key]) for key in ('from', 'until')) or window['from'] == window['until']:
+                raise error
+            window = {'from': window['from'], 'until': window['until'], 'days': sorted(days)}
+        try:
+            since = now_iso(_when(item.get('countsFrom')).astimezone(datetime.timezone.utc))
+            hold = None if hold is None else now_iso(_when(hold).astimezone(datetime.timezone.utc))
+        except (AttributeError, TypeError, ValueError) as problem:
+            raise error from problem
+        clean_offs.append({'id': item['id'], 'entityIds': list(entities), 'minutes': minutes, 'window': window, 'holdUntil': hold, 'countsFrom': since})
+    return {'timezone': zone, 'commands': clean_commands, 'routines': clean_routines, 'autoOffs': clean_offs}
+
+
+# 1.15 (#761): Kinekt hears a light is about to go off this long before; one that won't go off is tried again each
+# minute for this many minutes, then its rule's maker is told.
+MAX_AUTO_OFFS = 20
+AUTO_OFF_SOON_MINUTES = 5
+
+
+def auto_off_span(window, now, zone):
+    """The hours `now` is in, in UTC (start, end), or None outside them. Hours that end at or before their start end the
+    next morning; `days` are the days they start on."""
+    today = now.astimezone(zoneinfo.ZoneInfo(zone)).date()
+    for day in (today, today - datetime.timedelta(days=1)):
+        if day.isoweekday() not in window['days']:
+            continue
+        end_day = day if window['until'] > window['from'] else day + datetime.timedelta(days=1)
+        # In UTC before any arithmetic: a night the clocks change is an hour longer or shorter.
+        start = routine_time({'at': {'kind': 'time', 'time': window['from']}}, day, zone, None).astimezone(datetime.timezone.utc)
+        end = routine_time({'at': {'kind': 'time', 'time': window['until']}}, end_day, zone, None).astimezone(datetime.timezone.utc)
+        if start <= now < end:
+            return start, end
+    return None
+
+
+def auto_offs(rules, states, now, zone, held):
+    """Lights that are on and when each goes off. `states`: entity -> (state, when it changed). It counts from the latest
+    of: when the light came on, when the hours started, and when the rule was made (`countsFrom`); never before a Keep on
+    ends (`holdUntil`). One that would go off after the hours end stays on. Devices in `held` (a trip or season holding
+    them) are left alone. Two rules for one light: the earlier wins. Returns [{'autoOffId', 'entityId', 'offAt'}]."""
+    if not zone:
+        return []
+    soonest = {}
+    for rule in rules:
+        span = None
+        if rule['window'] is not None:
+            span = auto_off_span(rule['window'], now, zone)
+            if span is None:
+                continue
+        for entity in rule['entityIds']:
+            state, changed = states.get(entity) or (None, None)
+            if state != 'on' or entity in held:
+                continue
+            since = max([changed, _when(rule['countsFrom'])] + ([span[0]] if span else []))
+            off_at = since + datetime.timedelta(minutes=rule['minutes'])
+            if rule['holdUntil']:
+                off_at = max(off_at, _when(rule['holdUntil']))
+            if span and off_at >= span[1]:
+                continue
+            if entity not in soonest or off_at < soonest[entity]['offAt']:
+                soonest[entity] = {'autoOffId': rule['id'], 'entityId': entity, 'offAt': off_at}
+    return list(soonest.values())
 
 
 def valid_lock_action(action):

@@ -89,6 +89,11 @@ folder and restart Home Assistant.
 3. Back in Kinekt, once it says Connected: **Family → Home Assistant → Connection & advanced → Get the list from Home
    Assistant**, then **Choose what to share** by name. Or add a washer, grill, hot tub, lock or TV from its own section.
 
+**1.15:** lights and plugs can turn themselves off when they're left on: after the minutes a grown-up chose in Kinekt,
+between two times or all day. This integration does the counting, so it works without a connection; Kinekt hears 5
+minutes before, for the heads-up. Turned off and on by hand, a light starts its minutes over. A light a season or visit
+is holding is left alone. A restart of Home Assistant starts the count again.
+
 **1.14:** each motion camera tells Kinekt whether Home Assistant can reach it, and its battery if it has one. A
 camera offline for an hour, or down to 20%, tells the family's owners, and Family → Home Assistant → Cameras shows
 it ("offline for 10 days", "🔋 18%").
