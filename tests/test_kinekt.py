@@ -19,6 +19,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry, async_
 from custom_components.kinekt import logic
 from custom_components.kinekt.const import CONF_ALLOW_LOCKS, CONF_API_URL, CONF_CODE_SLOTS, CONF_CREDENTIAL, DOMAIN
 import zoneinfo
+from unittest.mock import AsyncMock, patch
 
 API = 'https://kinekt.test'
 CODE = 'a' * 64
@@ -357,6 +358,12 @@ def lights(commands=(), routines=(), timezone='America/Denver'):
     return {'timezone': timezone, 'commands': list(commands), 'routines': list(routines)}
 
 
+async def keep_schedule(bridge, routine):
+    """Kinekt's schedule, saved without the real clock running it: a 20:30 one failed its test at 8:32 PM."""
+    with patch.object(bridge, 'run_routines', AsyncMock()):
+        await bridge.take_lights(logic.validate_lights(lights(routines=[routine])))
+
+
 async def test_a_light_turned_off_now_from_kinekt(hass: HomeAssistant, aioclient_mock):
     """TK, Nov 18: "I forgot to turn the basement off. Turn that light off now." Once, and Kinekt hears how it went."""
     hass.states.async_set('sun.sun', 'above_horizon')
@@ -371,7 +378,7 @@ async def test_a_light_turned_off_now_from_kinekt(hass: HomeAssistant, aioclient
     assert hass.states.get('light.porch').state == 'off'
     assert await until(lambda: sent(aioclient_mock, '/v1/home-bridge/lights/report'))
     assert sent(aioclient_mock, '/v1/home-bridge/lights/report')[0] == {'commandId': COMMAND, 'status': 'done'}
-    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off']
+    assert sent(aioclient_mock, '/v1/home-bridge/report')[0]['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off', 'fans']
     # The same request again (Kinekt hasn't heard yet): it doesn't run twice.
     await bridge.take_lights(logic.validate_lights(lights([off])))
     assert calls == ['turn_off']
@@ -454,7 +461,7 @@ async def test_a_schedule_tries_again_for_its_ten_minutes(hass: HomeAssistant, a
     assert await until(lambda: bridge.etag == 'e1')
     bridge.revoked = True
     routine = {'id': ROUTINE, 'entityIds': ['switch.tree_plug'], 'command': 'turn_on', 'at': {'kind': 'time', 'time': '17:00'}, 'days': [1, 2, 3, 4, 5, 6, 7]}
-    await bridge.take_lights(logic.validate_lights(lights(routines=[routine])))
+    await keep_schedule(bridge, routine)
     at = datetime.datetime(2026, 12, 19, 17, 0, 30, tzinfo=zoneinfo.ZoneInfo('America/Denver'))
     await bridge.run_routines(at)
     assert calls == ['turn_on'] and len(bridge.ledger['lightRetries']) == 1
@@ -484,7 +491,7 @@ async def feeder_plug(hass, aioclient_mock, takes, changes):
     assert await until(lambda: bridge.etag == 'e1')
     bridge.revoked = True
     routine = {'id': ROUTINE, 'entityIds': ['switch.feeder_plug'], 'command': 'turn_off', 'at': {'kind': 'time', 'time': '04:30'}, 'days': [1, 2, 3, 4, 5, 6, 7]}
-    await bridge.take_lights(logic.validate_lights(lights(routines=[routine])))
+    await keep_schedule(bridge, routine)
     return bridge, calls, datetime.datetime(2026, 12, 21, 4, 30, 20, tzinfo=zoneinfo.ZoneInfo('America/Denver'))
 
 
@@ -564,7 +571,7 @@ async def test_a_schedule_runs_once_at_its_time_and_a_trip_wins(hass: HomeAssist
     assert await until(lambda: bridge.etag == 'e1')
     bridge.revoked = True  # quiet the waiting loop; schedules run from the ledger regardless
     routine = {'id': ROUTINE, 'entityIds': ['light.porch'], 'command': 'turn_off', 'at': {'kind': 'time', 'time': '20:30'}, 'days': [1, 2, 3, 4, 5, 6, 7]}
-    await bridge.take_lights(logic.validate_lights(lights(routines=[routine])))
+    await keep_schedule(bridge, routine)
     zone = zoneinfo.ZoneInfo('America/Denver')
     before = datetime.datetime(2026, 11, 18, 20, 29, tzinfo=zone)
     await bridge.run_routines(before)
@@ -598,7 +605,7 @@ async def test_a_schedule_at_sunset_uses_home_assistants_sunset(hass: HomeAssist
     sunset = datetime.datetime(2026, 11, 18, 23, 40, tzinfo=datetime.timezone.utc)
     bridge.sun = lambda kind, day: sunset if kind == 'sunset' else None
     routine = {'id': ROUTINE, 'entityIds': ['light.porch'], 'command': 'turn_on', 'at': {'kind': 'sunset', 'offsetMinutes': 30}, 'days': [3]}
-    await bridge.take_lights(logic.validate_lights(lights(routines=[routine])))
+    await keep_schedule(bridge, routine)
     await bridge.run_routines(sunset + datetime.timedelta(minutes=29))
     assert calls == []
     await bridge.run_routines(sunset + datetime.timedelta(minutes=31))
@@ -779,7 +786,7 @@ async def test_a_kinekt_restarting_is_not_an_older_kinekt(hass: HomeAssistant, a
     assert await until(lambda: not bridge.legacy and bridge.unwatch is not None, seconds=5)
     await bridge.check_in(fetch=False)
     reports = sent(aioclient_mock, '/v1/home-bridge/report')
-    assert reports and reports[-1].get('features') == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off']
+    assert reports and reports[-1].get('features') == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off', 'fans']
 
 
 
@@ -816,7 +823,7 @@ async def test_kinekt_cannot_move_a_lock_until_the_family_allows_it(hass: HomeAs
     assert hass.states.get('lock.garage_door').state == 'locked'
     assert sent(aioclient_mock, '/v1/home-bridge/locks/report')[0] == {'commandId': LOCK_COMMAND, 'status': 'failed'}
     report = sent(aioclient_mock, '/v1/home-bridge/report')[0]
-    assert report['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off']
+    assert report['features'] == ['lights', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off', 'fans']
     # The lock's state is shared like any reading (only its state, no attributes).
     assert {'entityId': 'lock.garage_door', 'state': 'locked', 'unit': None} in report['states']
 
@@ -837,7 +844,7 @@ async def test_with_the_option_on_kinekt_locks_and_unlocks_once(hass: HomeAssist
     assert result['type'] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     assert entry.options[CONF_ALLOW_LOCKS] is True and bridge.allow_locks is True
-    assert await until(lambda: any(r.get('features') == ['lights', 'locks', 'lock-timers', 'unlock-windows', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off'] for r in sent(aioclient_mock, '/v1/home-bridge/report')))
+    assert await until(lambda: any(r.get('features') == ['lights', 'locks', 'lock-timers', 'unlock-windows', 'tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off', 'fans'] for r in sent(aioclient_mock, '/v1/home-bridge/report')))
 
     unlock = {'id': LOCK_COMMAND, 'entityId': 'lock.garage_door', 'command': 'unlock', 'expiresAt': iso(datetime.timedelta(minutes=2))}
     await bridge.run_lock_commands(logic.validate_locks({'commands': [unlock]})['commands'])
@@ -1655,3 +1662,171 @@ async def test_cameras_report_whether_they_answer_and_their_battery(hass: HomeAs
     assert all(datetime.datetime.fromisoformat(c['since']).tzinfo for c in cameras)
     # Nothing but the camera's state and battery: no shared readings beyond what the family picked.
     assert 'porch' not in json.dumps(cameras)
+
+
+# 1.16: air purifiers and fans (#792; TK, Dec 31: "Schedules for when it's on off low med hi… Filter life").
+PURIFIER = {'preset_modes': ['sleep'], 'preset_mode': None, 'percentage': 100, 'percentage_step': 100 / 3, 'supported_features': 57}
+
+
+def fans(commands=(), routines=()):
+    return {'timezone': 'America/Denver', 'commands': list(commands), 'routines': list(routines)}
+
+
+def a_fan_tap(command, n=1, entity='fan.bedroom'):
+    return {'id': f'7d2b8f3c-0000-4000-8000-0000000002{n:02d}', 'entityId': entity, 'command': command, 'expiresAt': iso(datetime.timedelta(minutes=5))}
+
+
+def purifier(hass, obeys=None):
+    """A Core 200S as Home Assistant's own integration has it: its fan, its filter and the button that starts it over."""
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    obeys = obeys if obeys is not None else {'now': True}
+    entry = MockConfigEntry(domain='vesync')
+    entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(config_entry_id=entry.entry_id, identifiers={('vesync', 'x1')}, model='Core200S', name='Bedroom')
+    registry = er.async_get(hass)
+    for domain, key, name in (('fan', 'x1', 'bedroom'), ('sensor', 'x1-filter-life', 'bedroom_filter_lifetime'), ('button', 'x1-reset', 'bedroom_reset_filter')):
+        registry.async_get_or_create(domain, 'vesync', key, device_id=device.id, suggested_object_id=name)
+    hass.states.async_set('sun.sun', 'above_horizon')
+    hass.states.async_set('fan.bedroom', 'on', PURIFIER)
+    hass.states.async_set('sensor.bedroom_filter_lifetime', '0', {'unit_of_measurement': '%'})
+    hass.states.async_set('button.bedroom_reset_filter', 'unknown')
+    calls = []
+
+    async def handle(call):
+        calls.append((call.service, {k: v for k, v in call.data.items() if k != 'entity_id'}))
+        if not obeys['now']:
+            return
+        if call.service == 'press':
+            hass.states.async_set('sensor.bedroom_filter_lifetime', '100', {'unit_of_measurement': '%'})
+            return
+        state, now = hass.states.get('fan.bedroom').state, dict(hass.states.get('fan.bedroom').attributes)
+        if call.service == 'set_percentage':
+            state, now = 'on', {**now, 'percentage': call.data['percentage'], 'preset_mode': None}
+        elif call.service == 'set_preset_mode':
+            state, now = 'on', {**now, 'percentage': None, 'preset_mode': call.data['preset_mode']}
+        else:
+            state = 'on' if call.service == 'turn_on' else 'off'
+        hass.states.async_set('fan.bedroom', state, now)
+    for service in ('turn_on', 'turn_off', 'set_percentage', 'set_preset_mode'):
+        hass.services.async_register('fan', service, handle)
+    hass.services.async_register('button', 'press', handle)
+    return calls
+
+
+async def with_purifier(hass, mock, obeys=None):
+    calls = purifier(hass, obeys)
+    chosen = {'entityIds': ['sun.sun', 'fan.bedroom']}
+    kinekt(mock, config=chosen, wait={'etag': 'e1', 'config': chosen, 'effects': [], 'fans': fans(), 'checkInSeconds': 600})
+    entry = await setup(hass, mock)
+    bridge = entry.runtime_data
+    assert await until(lambda: bridge.etag == 'e1')
+    bridge.revoked = True
+    return bridge, calls
+
+
+async def test_a_purifier_says_how_it_is_set_and_its_filter(hass: HomeAssistant, aioclient_mock):
+    bridge, _calls = await with_purifier(hass, aioclient_mock)
+    report = sent(aioclient_mock, '/v1/home-bridge/report')[-1]
+    assert 'fans' in report['features']
+    assert report['fans'] == [{'entityId': 'fan.bedroom', 'levels': ['sleep', 'low', 'medium', 'high'], 'level': 'high', 'model': 'Core200S', 'filter': 0, 'canReset': True}]
+    # Nothing else about it leaves: its filter isn't among the shared readings.
+    assert [s['entityId'] for s in report['states']] == ['sun.sun', 'fan.bedroom']
+    hass.states.async_set('sensor.bedroom_filter_lifetime', 'unavailable')
+    assert bridge.fans(['fan.bedroom'])[0]['filter'] is None
+
+
+async def test_a_purifier_is_set_from_kinekt_once(hass: HomeAssistant, aioclient_mock):
+    bridge, calls = await with_purifier(hass, aioclient_mock)
+    taps = [a_fan_tap('sleep', 1), a_fan_tap('low', 2), a_fan_tap('medium', 3), a_fan_tap('high', 4), a_fan_tap('turn_off', 5), a_fan_tap('reset_filter', 6)]
+    await bridge.take_fans(logic.validate_fans(fans(taps)))
+    await bridge.take_fans(logic.validate_fans(fans(taps)))
+    assert calls == [('set_preset_mode', {'preset_mode': 'sleep'}), ('set_percentage', {'percentage': 33}), ('set_percentage', {'percentage': 66}),
+                     ('set_percentage', {'percentage': 100}), ('turn_off', {}), ('press', {})]
+    assert [r['status'] for r in sent(aioclient_mock, 'lights/report')] == ['done'] * 6
+    assert bridge.fans(['fan.bedroom'])[0]['filter'] == 100
+    # It has no auto: refused here too, whatever Kinekt asks, and tried no more once the tap expires.
+    await bridge.take_fans(logic.validate_fans(fans([a_fan_tap('auto', 7)])))
+    assert len(calls) == 6
+    await bridge.retry_lights(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=6))
+    assert sent(aioclient_mock, 'lights/report')[-1]['status'] == 'failed' and len(calls) == 6
+
+
+def bedtime(now, command='sleep'):
+    at = now.astimezone(DENVER)
+    return {'id': ROUTINE, 'entityIds': ['fan.bedroom'], 'command': command, 'at': {'kind': 'time', 'time': at.strftime('%H:%M')}, 'days': [1, 2, 3, 4, 5, 6, 7]}
+
+
+async def test_a_purifier_schedule_runs_from_the_ledger_and_a_hand_wins(hass: HomeAssistant, aioclient_mock):
+    obeys = {'now': False}
+    bridge, calls = await with_purifier(hass, aioclient_mock, obeys)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    bridge.ledger['fans'] = {'timezone': 'America/Denver', 'routines': logic.validate_fans(fans(routines=[bedtime(now)]))['routines']}
+    await bridge.run_routines(now)
+    await bridge.run_routines(now)
+    assert calls == [('set_preset_mode', {'preset_mode': 'sleep'})], 'once a day'
+    # It took the call and stayed on high: tried again after a minute, and it works.
+    obeys['now'] = True
+    await bridge.retry_lights(now + datetime.timedelta(seconds=90))
+    assert len(calls) == 2 and hass.states.get('fan.bedroom').attributes['preset_mode'] == 'sleep' and bridge.ledger['lightRetries'] == []
+    # Another day it doesn't, and someone sets it to low themselves (still on the whole time): left alone, nobody told.
+    hass.states.async_set('fan.bedroom', 'on', PURIFIER)
+    obeys['now'], bridge.ledger['fanRuns'] = False, {}
+    await bridge.run_routines(now)
+    hass.states.async_set('fan.bedroom', 'on', {**PURIFIER, 'percentage': 33})
+    await bridge.retry_lights(now + datetime.timedelta(seconds=90))
+    assert len(calls) == 3 and bridge.ledger['lightRetries'] == [] and not bridge.ledger.get('lightMisses')
+
+
+async def test_a_purifier_that_never_does_its_schedule_is_told(hass: HomeAssistant, aioclient_mock):
+    bridge, _calls = await with_purifier(hass, aioclient_mock, {'now': False})
+    now = datetime.datetime.now(datetime.timezone.utc)
+    bridge.ledger['fans'] = {'timezone': 'America/Denver', 'routines': logic.validate_fans(fans(routines=[bedtime(now)]))['routines']}
+    await bridge.run_routines(now)
+    await bridge.retry_lights(now + datetime.timedelta(minutes=11))
+    assert [(m['entityId'], m['command'], m['routineId']) for m in sent(aioclient_mock, 'lights/missed')] == [('fan.bedroom', 'sleep', ROUTINE)]
+
+
+def test_what_each_fan_can_do():
+    def levels(**changes):
+        return logic.fan_levels({**PURIFIER, **changes})
+    assert levels() == ['sleep', 'low', 'medium', 'high']
+    assert levels(preset_modes=['Auto', 'Sleep', 'Turbo']) == ['sleep', 'auto', 'low', 'medium', 'high']
+    assert levels(percentage_step=50, preset_modes=None) == ['low', 'high']
+    assert levels(percentage_step=100, preset_modes=[]) == [] and levels(supported_features=48, preset_modes=[]) == [], 'only on and off'
+    assert levels(percentage_step='x') == ['sleep']
+    for count in range(2, 11):
+        step = {**PURIFIER, 'percentage_step': 100 / count}
+        for level in logic.fan_levels(step)[1:]:
+            _service, data = logic.fan_service(level, step)
+            assert logic.fan_level('on', {**step, 'percentage': data['percentage']}) == level, (count, level)
+    smooth = {**PURIFIER, 'percentage_step': 1}
+    assert [logic.fan_level('on', {**smooth, 'percentage': p}) for p in (10, 33, 66, 90)] == ['low', 'low', 'medium', 'high']
+    assert logic.fan_level('on', {**PURIFIER, 'percentage_step': 20, 'percentage': 40}) is None, 'a speed between'
+    assert logic.fan_level('off', PURIFIER) is None and logic.fan_level('on', {**PURIFIER, 'preset_mode': 'turbo'}) is None
+    assert logic.fan_service('auto', PURIFIER) is None
+
+
+def test_fan_settings_are_checked():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    assert logic.validate_fans(None) == {'timezone': None, 'commands': [], 'routines': []}
+    for bad in ([], fans([a_fan_tap('explode')]), fans([a_fan_tap('low', entity='light.porch')]), fans([a_fan_tap('reset_filter', entity='button.restart')]),
+                fans(routines=[bedtime(now, 'reset_filter')]), fans(routines=[{**bedtime(now), 'entityIds': ['fan.bedroom', 'switch.plug']}]), fans(routines=[{**bedtime(now), 'days': [0]}])):
+        try:
+            logic.validate_fans(bad)
+        except logic.BridgeError:
+            continue
+        raise AssertionError(f'accepted {bad}')
+    # And a fan never counts as a light.
+    try:
+        logic.validate_lights({**lights(), 'routines': [bedtime(now, 'turn_on')]})
+    except logic.BridgeError:
+        return
+    raise AssertionError('a fan among the lights')
+
+
+def test_up_to_100_things_shared():
+    """1.16: 100, was 30."""
+    many = [f'sensor.room_{i}' for i in range(101)]
+    assert logic.validate_selection({'entityIds': many[:100]}) == many[:100]
+    with pytest.raises(logic.BridgeError):
+        logic.validate_selection({'entityIds': many})

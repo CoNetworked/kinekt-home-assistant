@@ -52,13 +52,17 @@ def shareable(entity):
     return valid_entity(entity) and entity.split('.')[0] in CATALOG_DOMAINS
 
 
+# 1.16: was 30. Kinekt asks for more than 30 only once this integration says 'fans'.
+MAX_SHARED = 100
+
+
 def validate_selection(selection):
     """The selected entity IDs from /v1/home-bridge/config."""
     if not isinstance(selection, dict):
         raise BridgeError('Kinekt returned an invalid home selection.')
     selected = selection.get('entityIds')
     # 1.11 (#579): an empty selection is fine: paired with a name only, nothing shared until the owner picks devices.
-    if not isinstance(selected, list) or not 0 <= len(selected) <= 30 or len(set(selected)) != len(selected) or not all(valid_entity(e) for e in selected):
+    if not isinstance(selected, list) or not 0 <= len(selected) <= MAX_SHARED or len(set(selected)) != len(selected) or not all(valid_entity(e) for e in selected):
         raise BridgeError('Kinekt returned an invalid home entity selection.')
     return selected
 
@@ -202,11 +206,8 @@ def _when(value):
     return moment
 
 
-def validate_lights(payload):
-    """What Kinekt says to do with lights. None (a Kinekt before lights): nothing to do."""
-    if payload is None:
-        return {'timezone': None, 'commands': [], 'routines': [], 'autoOffs': []}
-    error = BridgeError('Kinekt returned invalid light settings.')
+def _clean_kept(payload, valid, error):
+    """What lights and fans share: the family's time zone, what's asked now, and the schedules, each checked with `valid`."""
     if not isinstance(payload, dict):
         raise error
     zone = payload.get('timezone')
@@ -221,7 +222,7 @@ def validate_lights(payload):
         raise error
     clean_commands = []
     for item in commands:
-        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']) or not valid_action(item) or not isinstance(item.get('expiresAt'), str):
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']) or not valid(item) or not isinstance(item.get('expiresAt'), str):
             raise error
         try:
             expires = _when(item['expiresAt'])
@@ -230,22 +231,23 @@ def validate_lights(payload):
         clean_commands.append({'id': item['id'], 'entityId': item['entityId'], 'command': item['command'], 'expiresAt': now_iso(expires.astimezone(datetime.timezone.utc))})
     clean_routines = []
     for item in routines:
-        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']) or item.get('command') not in COMMANDS:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not UUID.fullmatch(item['id']) or item.get('command') == RESET_FILTER:
             raise error
-        entities, days, at = item.get('entityIds'), item.get('days'), item.get('at')
-        if not isinstance(entities, list) or not 1 <= len(entities) <= 8 or len(set(entities)) != len(entities) or any(not valid_action({'entityId': e, 'command': item['command']}) for e in entities):
+        entities, days = item.get('entityIds'), item.get('days')
+        if not isinstance(entities, list) or not 1 <= len(entities) <= 8 or len(set(entities)) != len(entities) or any(not valid({'entityId': e, 'command': item.get('command')}) for e in entities):
             raise error
         if not isinstance(days, list) or not 1 <= len(days) <= 7 or len(set(days)) != len(days) or any(type(d) is not int or not 1 <= d <= 7 for d in days):
             raise error
-        if not isinstance(at, dict):
-            raise error
-        if at.get('kind') == 'time' and isinstance(at.get('time'), str) and CLOCK.fullmatch(at['time']):
-            clean_at = {'kind': 'time', 'time': at['time']}
-        elif at.get('kind') in ('sunset', 'sunrise') and type(at.get('offsetMinutes')) is int and -180 <= at['offsetMinutes'] <= 180:
-            clean_at = {'kind': at['kind'], 'offsetMinutes': at['offsetMinutes']}
-        else:
-            raise error
-        clean_routines.append({'id': item['id'], 'entityIds': list(entities), 'command': item['command'], 'at': clean_at, 'days': sorted(days)})
+        clean_routines.append({'id': item['id'], 'entityIds': list(entities), 'command': item['command'], 'at': _clean_at(item.get('at'), error), 'days': sorted(days)})
+    return {'timezone': zone, 'commands': clean_commands, 'routines': clean_routines}
+
+
+def validate_lights(payload):
+    """What Kinekt says to do with lights. None (a Kinekt before lights): nothing to do."""
+    if payload is None:
+        return {'timezone': None, 'commands': [], 'routines': [], 'autoOffs': []}
+    error = BridgeError('Kinekt returned invalid light settings.')
+    kept = _clean_kept(payload, valid_action, error)
     # 1.15 (#761): lights off after some minutes on. A Kinekt before it doesn't send any.
     auto_offs = payload.get('autoOffs', [])
     if not isinstance(auto_offs, list) or len(auto_offs) > MAX_AUTO_OFFS:
@@ -272,7 +274,107 @@ def validate_lights(payload):
         except (AttributeError, TypeError, ValueError) as problem:
             raise error from problem
         clean_offs.append({'id': item['id'], 'entityIds': list(entities), 'minutes': minutes, 'window': window, 'holdUntil': hold, 'countsFrom': since})
-    return {'timezone': zone, 'commands': clean_commands, 'routines': clean_routines, 'autoOffs': clean_offs}
+    return {**kept, 'autoOffs': clean_offs}
+
+
+# 1.16 (#792): air purifiers and fans, run like the lights with the ways each can run. A level is Home Assistant's own
+# preset (sleep, auto) or a share of its speeds (low, medium, high).
+FAN_LEVELS = ('sleep', 'auto', 'low', 'medium', 'high')
+FAN_PRESETS = {'sleep': ('sleep', 'night', 'sleep mode', 'night mode'), 'auto': ('auto', 'smart', 'automatic', 'auto mode')}
+RESET_FILTER = 'reset_filter'
+
+
+def valid_fan_action(action):
+    """One fan, on, off, at a level, or its filter's count started over: never anything else, whatever Kinekt sends."""
+    return (isinstance(action, dict) and valid_entity(action.get('entityId')) and action['entityId'].startswith('fan.')
+            and action.get('command') in COMMANDS | set(FAN_LEVELS) | {RESET_FILTER})
+
+
+def validate_fans(payload):
+    """What Kinekt says to do with air purifiers and fans. None (a Kinekt before 1.16): nothing to do."""
+    if payload is None:
+        return {'timezone': None, 'commands': [], 'routines': []}
+    return _clean_kept(payload, valid_fan_action, BridgeError('Kinekt returned invalid fan settings.'))
+
+
+def _fan_speeds(attributes):
+    """How many speeds it has (Home Assistant gives the size of a step), 0 when it can't be set."""
+    try:
+        step, features = float(attributes.get('percentage_step') or 0), int(attributes.get('supported_features') or 0)
+    except (TypeError, ValueError):
+        return 0
+    return round(100 / step) if step > 0 and features & 1 else 0
+
+
+def _fan_preset(level, attributes):
+    """The fan's own name for sleep or auto, or None when it has no such mode."""
+    return next((mode for mode in attributes.get('preset_modes') or [] if isinstance(mode, str) and mode.lower() in FAN_PRESETS[level]), None)
+
+
+def _fan_steps(attributes):
+    """low, medium and high as percentages. Up to ten speeds: the lowest, the middle and the highest; more: thirds."""
+    count = _fan_speeds(attributes)
+    if count < 2:
+        return {}
+    if count > 10:
+        return {'low': 33, 'medium': 66, 'high': 100}
+    steps = {'low': 100 // count, 'high': 100}
+    if count > 2:
+        steps['medium'] = (count // 2 + 1) * 100 // count
+    return steps
+
+
+def fan_levels(attributes):
+    steps = _fan_steps(attributes)
+    return [level for level in FAN_LEVELS if level in steps or (level in FAN_PRESETS and _fan_preset(level, attributes))]
+
+
+def fan_level(state, attributes):
+    """How it's running now: one of its levels, or None (off, or a speed or mode that isn't one of them)."""
+    if state != 'on':
+        return None
+    mode = attributes.get('preset_mode')
+    if mode:
+        return next((level for level in FAN_PRESETS if _fan_preset(level, attributes) == mode), None)
+    steps, percentage = _fan_steps(attributes), attributes.get('percentage')
+    if not steps or not isinstance(percentage, (int, float)) or percentage <= 0:
+        return None
+    count = _fan_speeds(attributes)
+    if count > 10:
+        return 'low' if percentage <= 40 else 'medium' if percentage <= 75 else 'high'
+    # The nearest of its speeds: 33 of three is the first.
+    nth = lambda value: round(value * count / 100)
+    return next((level for level, value in steps.items() if nth(value) == nth(percentage)), None)
+
+
+def fan_service(command, attributes):
+    """(service, its data) for a command, or None when this fan can't do it."""
+    if command in COMMANDS:
+        return command, {}
+    if command in FAN_PRESETS:
+        mode = _fan_preset(command, attributes)
+        return ('set_preset_mode', {'preset_mode': mode}) if mode else None
+    percentage = _fan_steps(attributes).get(command)
+    return ('set_percentage', {'percentage': percentage}) if percentage else None
+
+
+def fan_is(command, state, attributes):
+    return state == wanted_state(command) if command in COMMANDS else fan_level(state, attributes) == command
+
+
+FILTER_LIFE = re.compile(r'filter.*(life|lifetime|remaining|left|level)')
+FILTER_RESET = re.compile(r'(reset.*filter|filter.*reset)')
+
+
+def fan_report(entity, state, attributes, model, filter_left, can_reset):
+    """One shared fan for Kinekt: what it can do, how it's set, its model, and what's left of its filter (0-100 or None)."""
+    left = None
+    try:
+        left = max(0, min(100, round(float(filter_left))))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    name = ' '.join(model.split())[:60].strip() if isinstance(model, str) else ''
+    return {'entityId': entity, 'levels': fan_levels(attributes), 'level': fan_level(state, attributes), 'model': name or None, 'filter': left, 'canReset': bool(can_reset)}
 
 
 # 1.15 (#761): Kinekt hears a light is about to go off this long before; one that won't go off is tried again each

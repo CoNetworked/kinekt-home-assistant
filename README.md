@@ -9,7 +9,7 @@ router ports, no public address and no Home Assistant password to hand over.
 
 ## What leaves your home
 
-Only the readings a household owner picks in Kinekt, up to 30, and for each one just its state and
+Only the readings a household owner picks in Kinekt, up to 100, and for each one just its state and
 unit (for example `21 °C`). Never locations, history, people, cameras or other attributes. The
 integration enforces this itself: it reads and watches only sensors, binary sensors, lights, fans,
 switches, locks (since 1.4), TVs and streaming boxes (media players, since 1.7), weather and sun,
@@ -88,6 +88,11 @@ folder and restart Home Assistant.
 2. In Home Assistant: **Settings → Devices & services → Add integration → Kinekt**, and paste the code.
 3. Back in Kinekt, once it says Connected: **Family → Home Assistant → Connection & advanced → Get the list from Home
    Assistant**, then **Choose what to share** by name. Or add a washer, grill, hot tub, lock or TV from its own section.
+
+**1.16:** air purifiers and fans you share can be run from Kinekt: off, sleep, auto, low, medium or high, whichever
+yours has, now or on a schedule this integration keeps and runs, connection or not. Kinekt also hears the device's
+model and how much of its filter is left, and can press its reset button after you change it. A family can share up
+to 100 things, not 30.
 
 **1.15:** lights and plugs can turn themselves off when they're left on: after the minutes a grown-up chose in Kinekt,
 between two times or all day. This integration does the counting, so it works without a connection; Kinekt hears 5

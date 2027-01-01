@@ -20,6 +20,7 @@ import aiohttp
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
@@ -152,7 +153,7 @@ class KinektBridge:
         self.selected = selected
         self.stop_watching()
         if not self.legacy:
-            self.unwatch = async_track_state_change_event(self.hass, [e for e in selected if logic.shareable(e)], self.changed)
+            self.unwatch = async_track_state_change_event(self.hass, [e for e in selected if logic.shareable(e)] + [f['life'] for f in map(self.fan_parts, self.shared_fans(selected)) if f['life']], self.changed)
 
     def stop_watching(self):
         if self.unwatch:
@@ -185,11 +186,13 @@ class KinektBridge:
             # 1.10: reconnecting a washer or dryer whose readings have stopped (#543).
             # 1.11: an empty selection is fine (#579), so Kinekt lets the owner share nothing.
             # 1.15: lights that turn themselves off (#761).
-            report['features'] = (['lights', 'locks', 'lock-timers', 'unlock-windows'] if self.allow_locks else ['lights']) + ['tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off']
+            report['features'] = (['lights', 'locks', 'lock-timers', 'unlock-windows'] if self.allow_locks else ['lights']) + ['tvs', 'app-links', 'show-links', 'android-tv', 'tv-text', 'reconnect', 'empty-selection', 'cameras', 'auto-off', 'fans']
             report['codeLocks'] = [e for e in selected if self.code_driver(e)]
             report['media'] = self.media(selected)
             # 1.14 (#669): each motion camera's health, so Kinekt can tell the owners one is offline or low on battery.
             report['cameras'] = self.cameras()
+            # 1.16 (#792): each shared air purifier or fan: what it can do, how it's set, and its filter.
+            report['fans'] = self.fans(selected)
         await self.send('/v1/home-bridge/report', report)
         return status
 
@@ -260,6 +263,59 @@ class KinektBridge:
             raise BridgeError('Refusing a home effect outside the light and switch allowlist.')
         domain = action['entityId'].split('.', 1)[0]
         await self.hass.services.async_call(domain, action['command'], {'entity_id': action['entityId']}, blocking=True)
+
+    async def run_action(self, action):
+        """A light's or plug's on or off, or what a fan is asked (1.16, #792)."""
+        if not str(action.get('entityId')).startswith('fan.'):
+            await self.call_service(action)
+            return
+        if not logic.valid_fan_action(action):
+            raise BridgeError('Refusing a fan command outside the allowlist.')
+        entity = action['entityId']
+        if action['command'] == logic.RESET_FILTER:
+            button = self.fan_parts(entity)['reset']
+            if not button:
+                raise BridgeError("This one's filter can't be started over from here.")
+            await self.hass.services.async_call('button', 'press', {'entity_id': button}, blocking=True)
+            return
+        current = self.hass.states.get(entity)
+        service = logic.fan_service(action['command'], dict(current.attributes)) if current is not None else None
+        if service is None:
+            raise BridgeError("This fan can't do that, or isn't answering.")
+        await self.hass.services.async_call('fan', service[0], {'entity_id': entity, **service[1]}, blocking=True)
+
+    @staticmethod
+    def shared_fans(selected):
+        return [e for e in selected if e.startswith('fan.') and logic.shareable(e)]
+
+    def fan_parts(self, entity):
+        """What's on the same device as a shared fan: its filter's reading, the button that starts it over, its model."""
+        found = {'life': None, 'reset': None, 'model': None}
+        registry = er.async_get(self.hass)
+        entry = registry.async_get(entity)
+        if not entry or not entry.device_id:
+            return found
+        device = dr.async_get(self.hass).async_get(entry.device_id)
+        found['model'] = device.model if device else None
+        for other in er.async_entries_for_device(registry, entry.device_id):
+            if other.domain == 'sensor' and not found['life'] and logic.FILTER_LIFE.search(other.entity_id):
+                reading = self.hass.states.get(other.entity_id)
+                if reading is not None and reading.attributes.get('unit_of_measurement') == '%':
+                    found['life'] = other.entity_id
+            elif other.domain == 'button' and not found['reset'] and logic.FILTER_RESET.search(other.entity_id):
+                found['reset'] = other.entity_id
+        return found
+
+    def fans(self, selected):
+        out = []
+        for entity in self.shared_fans(selected):
+            current = self.hass.states.get(entity)
+            if current is None:
+                continue
+            parts = self.fan_parts(entity)
+            life = self.hass.states.get(parts['life']) if parts['life'] else None
+            out.append(logic.fan_report(entity, current.state, dict(current.attributes), parts['model'], life.state if life else None, parts['reset']))
+        return out[:logic.MAX_SHARED]
 
     async def effects_cycle(self, now=None, revoked=False, drain=False, desired=None, local=False):
         """Apply and restore effects. Returns True once nothing is left to restore after revoking or draining.
@@ -338,6 +394,14 @@ class KinektBridge:
         await self.run_routines()
         await self.run_auto_offs()
 
+    async def take_fans(self, fans):
+        """1.16 (#792): air purifiers and fans, the same way: schedules kept in the ledger, then what's asked now."""
+        if fans['timezone']:
+            self.ledger['fans'] = {'timezone': fans['timezone'], 'routines': fans['routines']}
+            await self.save()
+        await self.run_commands(fans['commands'])
+        await self.run_routines()
+
     async def run_commands(self, commands):
         """On or off now. Each request runs once; how it went goes back to Kinekt (and retries if that fails). One that
         fails (1.12, #655: a Wi-Fi plug off Matter for a minute) is tried again until it expires; see retry_lights."""
@@ -345,7 +409,7 @@ class KinektBridge:
         for command in logic.due_commands(commands, set(done), datetime.datetime.now(datetime.timezone.utc)):
             self.drop_light_retries(command['entityId'])
             try:
-                await self.call_service(command)
+                await self.run_action(command)
                 status = 'done'
             except (HomeAssistantError, BridgeError) as error:
                 status = None
@@ -394,7 +458,7 @@ class KinektBridge:
                 state = self.hass.states.get(item['entityId'])
                 if state is not None and state.state not in ('unavailable', 'unknown'):
                     try:
-                        await self.call_service(action)
+                        await self.run_action(action)
                         status = 'done'
                         _LOGGER.info('Home lights: %s changed on a second try.', item['entityId'])
                     except (HomeAssistantError, BridgeError):
@@ -410,7 +474,14 @@ class KinektBridge:
 
     def light_is(self, action):
         state = self.hass.states.get(action['entityId'])
+        if state is not None and action['entityId'].startswith('fan.'):
+            return logic.fan_is(action['command'], state.state, dict(state.attributes))
         return state is not None and state.state == logic.wanted_state(action['command'])
+
+    def set_to(self, entity):
+        """How a fan is set now, to tell a hand on it from one that hasn't changed yet: its level changes, not its state."""
+        state = self.hass.states.get(entity)
+        return None if state is None or not entity.startswith('fan.') else f'{state.state} {state.attributes.get("preset_mode")} {state.attributes.get("percentage")}'
 
     async def retry_scheduled(self, item, now, until, after):
         """1.13 (#666): a schedule's on or off until the device really is on or off. True: keep trying. After a call Home
@@ -422,21 +493,22 @@ class KinektBridge:
         if self.light_is(action):
             return False
         called = logic._when(item.get('calledAt') or item['at'])
-        if item.get('took') and state is not None and state.state not in ('unavailable', 'unknown') and state.last_changed > called:
+        moved = self.set_to(item['entityId']) != item.get('was') if item['entityId'].startswith('fan.') else state is not None and state.last_changed > called
+        if item.get('took') and state is not None and state.state not in ('unavailable', 'unknown') and moved:
             _LOGGER.info('Home lights: %s was changed by hand after its schedule; left as it is.', item['entityId'])
             return False
         if until <= now:
-            _LOGGER.warning('Home lights: %s did not %s on schedule; it did not answer in time.', item['entityId'], 'turn on' if item['command'] == 'turn_on' else 'turn off')
+            _LOGGER.warning('Home lights: %s did not do its schedule (%s); it did not answer in time.', item['entityId'], item['command'])
             self.ledger.setdefault('lightMisses', []).append({'routineId': item['routineId'], 'entityId': item['entityId'], 'command': item['command'], 'at': item['at']})
             return False
         if now >= after and state is not None and state.state not in ('unavailable', 'unknown'):
             try:
                 item['calledAt'], item['took'] = logic.now_iso(), False
-                await self.call_service(action)
+                await self.run_action(action)
                 if self.light_is(action):
                     _LOGGER.info('Home lights: %s changed on a second try.', item['entityId'])
                     return False
-                item['took'] = True
+                item['took'], item['was'] = True, self.set_to(item['entityId'])
             except (HomeAssistantError, BridgeError):
                 pass
             item['after'] = logic.retry_after(now)
@@ -750,12 +822,16 @@ class KinektBridge:
             await self.save()
 
     async def run_routines(self, now=None):
-        """Schedules whose time has come, from the ledger; a light a trip is holding is left alone."""
-        kept = self.ledger.get('lights') or {}
+        """Schedules whose time has come, from the ledger; a light a trip is holding is left alone. 1.16: fans' too."""
+        await self.run_kept('lights', 'routineRuns', now)
+        await self.run_kept('fans', 'fanRuns', now)
+
+    async def run_kept(self, kind, runs, now):
+        kept = self.ledger.get(kind) or {}
         routines = kept.get('routines') or []
         if not routines:
             return
-        ran = dict(self.ledger.get('routineRuns') or {})
+        ran = dict(self.ledger.get(runs) or {})
         due = logic.due_routines(routines, ran, now or datetime.datetime.now(datetime.timezone.utc), kept.get('timezone'), self.sun, logic.held_devices(self.ledger))
         moment = now or datetime.datetime.now(datetime.timezone.utc)
         until = (moment + datetime.timedelta(minutes=logic.GRACE_MINUTES)).isoformat()
@@ -765,23 +841,23 @@ class KinektBridge:
                 # 1.13 (#666): which schedule and when, so one that never happens can be told to its maker.
                 retry = {'entityId': action['entityId'], 'command': action['command'], 'until': until, 'routineId': item['routineId'], 'at': moment.isoformat()}
                 try:
-                    await self.call_service(action)
+                    await self.run_action(action)
                     if not self.light_is(action):
                         # Home Assistant took it, but the device hasn't changed (yet): checked again in a minute.
-                        retry.update(after=(moment + datetime.timedelta(seconds=logic.CHECK_SECONDS)).isoformat(), calledAt=logic.now_iso(), took=True)
+                        retry.update(after=(moment + datetime.timedelta(seconds=logic.CHECK_SECONDS)).isoformat(), calledAt=logic.now_iso(), took=True, was=self.set_to(action['entityId']))
                         self.ledger.setdefault('lightRetries', []).append(retry)
                 except (HomeAssistantError, BridgeError):
                     # 1.12 (#655): tried again for the schedule's 10 minutes, so the tree lights still come on at sunset.
                     retry.update(after=logic.retry_after(now), calledAt=logic.now_iso())
                     self.ledger.setdefault('lightRetries', []).append(retry)
-                    _LOGGER.info('Home lights: a scheduled light did not change; trying again when it answers.')
+                    _LOGGER.info('Home %s: a scheduled one did not change; trying again when it answers.', kind)
             ran[item['routineId']] = item['day']
         if due:
             # Only schedules Kinekt still has are remembered.
             ids = {routine['id'] for routine in routines}
-            self.ledger['routineRuns'] = {key: day for key, day in ran.items() if key in ids}
+            self.ledger[runs] = {key: day for key, day in ran.items() if key in ids}
             await self.save()
-            _LOGGER.info('Home lights: %s schedule(s) ran.', len(due))
+            _LOGGER.info('Home %s: %s schedule(s) ran.', kind, len(due))
 
     async def run_auto_offs(self, now=None):
         """1.15 (#761): a light on for its rule's minutes goes off, from the ledger (connection or not), every 30 seconds.
@@ -889,7 +965,7 @@ class KinektBridge:
             current = self.hass.states.get(entity)
             if current is not None:
                 out.append(logic.project_media(entity, current.state, dict(current.attributes), self.platform_of(entity)))
-        return out[:30]
+        return out[:logic.MAX_SHARED]
 
     def tv_on(self, tv):
         """Whether the TV is on: the TV's own state, else the box's (None: can't tell)."""
@@ -1230,6 +1306,7 @@ class KinektBridge:
         selected = logic.validate_selection(config)
         desired = logic.validate_desired({'effects': answer.get('effects')})
         lights = logic.validate_lights(answer.get('lights'))
+        fans = logic.validate_fans(answer.get('fans'))
         locks = logic.validate_locks(answer.get('locks'))
         tvs = logic.validate_tvs(answer.get('tvs'))
         etag = answer.get('etag')
@@ -1247,6 +1324,7 @@ class KinektBridge:
             await self.reconnect(logic.validate_reconnects(config, selected))
             await self.effects_cycle(desired=desired)
             await self.take_lights(lights)
+            await self.take_fans(fans)
             await self.take_locks(locks)
             await self.take_tvs(tvs)
             self.etag = etag
